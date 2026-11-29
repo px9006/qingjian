@@ -98,7 +98,7 @@ class KeyboardView(
         fun onRestoreWord(): Boolean
 
         /** 删除键上往左划：删掉光标前的一个词。 */
-        fun onDeleteWord()
+        fun onDeleteWord(): Boolean
     }
 
     private val metrics = KeyboardMetrics(
@@ -682,10 +682,13 @@ class KeyboardView(
         // 只认「手指离按下点多远」：该删或该放回几步由总位移算出来，再和已经做过的步数对账。
         // 锚点固定在按下点，所以慢划（MOVE 很密）不会多删、快划（MOVE 很少）也不会少删，
         // 删除量只跟距离有关，跟划多快、采样多少无关。
-        val wanted = -horizontalSteps(dx, step)
+        // 步数只由「离按下点的总位移」决定；再夹一个上限，免得一甩手把整段删光
+        // （手指正常滑动也就一两格的幅度，滑出去老远不该按整段算）。
+        val raw = -horizontalSteps(dx, step)
+        val wanted = raw.coerceIn(-DRAG_MAX_STEPS, DRAG_MAX_STEPS)
         var changed = false
         while (deleteApplied < wanted) {
-            listener.onDeleteWord()
+            if (!listener.onDeleteWord()) break
             deleteApplied++
             changed = true
         }
@@ -761,5 +764,8 @@ class KeyboardView(
 
         /** 删除键上左拖时，滑过这么多 dp 删掉光标前一个字词（与 [CURSOR_STEP_DP] 同一套手感）。 */
         const val DELETE_STEP_DP = 14f
+
+        /** 一次拖动最多删/放回几步：手指正常幅度一两格，甩到屏幕另一头也不该整段清空。 */
+        const val DRAG_MAX_STEPS = 3
     }
 }

@@ -514,24 +514,32 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 标点）一个字符算一个；光标前紧挨着空白时先吃掉这一段空白。删掉的内容交给 Core 记一条
      * `cleared`，候选条上给「撤销」，与上划清空一致。
      */
-    fun deleteWord() {
+    fun deleteWord(): Boolean {
         if (composing) {
             val before = preedit
             onKey(Key.Backspace)
             // 组句里退一格：拼音行的末字少了才是真删掉了
-            if (preedit.length < before.length) dragDeleted.addLast(before.takeLast(1))
-            return
+            if (preedit.length < before.length) {
+                dragDeleted.addLast(before.takeLast(1))
+                return true
+            }
+            return false
         }
-        val connection = host.connection ?: return
+        val connection = host.connection ?: return false
         val remaining = connection.getTextBeforeCursor(MAX_WORD, 0)?.toString().orEmpty()
         // 按下删除键时已经先删掉一个字：那一下若删掉的正是「一段」（汉字、假名、标点各自算一段），
         // 这个手势要做的事已经做完了，不再接着删；删掉的是词里或空白里的一个字，就接着删完这一整段
         val first = beforeBackspace?.lastOrNull()
         val swallowed = first?.let { !engine.isWordChar(it) && !it.isWhitespace() } == true
         beforeBackspace = null
-        if (swallowed || remaining.isEmpty()) return
+        if (swallowed) {
+            // 按下那一下已经把这一段删掉了，这一笔不再删，但它得记下来，否则回滑放不回去
+            first?.let { dragDeleted.addLast(it.toString()) }
+            return first != null
+        }
+        if (remaining.isEmpty()) return false
         val length = engine.wordTailLength(remaining)
-        if (length <= 0) return
+        if (length <= 0) return false
         val removed = remaining.substring(remaining.length - length)
         connection.deleteSurroundingText(length, 0)
         // 按下的那一下已经删掉的字也算进这一笔：它就是这一段的最后一个字，
@@ -539,6 +547,7 @@ class Composer(private val engine: Engine, private val host: Host) {
         val head = first?.takeIf { engine.isWordChar(it) }?.toString().orEmpty()
         dragDeleted.addLast(head + removed)
         if (removed.isNotEmpty()) apply(engine.cleared(removed))
+        return head.isNotEmpty() || removed.isNotEmpty()
     }
 
     /**

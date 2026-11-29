@@ -29,7 +29,9 @@ android {
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersion
-        ndk { abiFilters += "arm64-v8a" }
+        // 默认 arm64-v8a；-Pabi=x86_64 用于 x86_64 模拟器 / 虚拟机验证
+        val abi = (project.findProperty("abi") as String?) ?: "arm64-v8a"
+        ndk { abiFilters += abi }
     }
 
     if (releaseKeystore != null) {
@@ -89,11 +91,13 @@ val cargoNdk by tasks.registering(Exec::class) {
     group = "qingjian"
     description = "cargo ndk 编译 qingjian-android（arm64-v8a，release）"
     workingDir = repoRoot
+    // 与 android.defaultConfig.ndk.abiFilters 用同一个开关，-Pabi 决定编哪个 ABI
+    val abi = (project.findProperty("abi") as String?) ?: "arm64-v8a"
     val ndkDir = android.sdkDirectory.resolve("ndk/${android.ndkVersion}")
     environment("ANDROID_NDK_HOME", ndkDir.absolutePath)
     commandLine(
         "cargo", "ndk",
-        "-t", "arm64-v8a",
+        "-t", abi,
         "--platform", "26",
         "-o", nativeLibs.get().asFile.absolutePath,
         "build", "-p", "qingjian-android", "--release", "--locked",
