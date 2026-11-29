@@ -25,6 +25,20 @@ import kotlin.math.hypot
  * 顶排的按键气泡要画到候选条上，父容器得关 clipChildren。
  */
 @SuppressLint("ViewConstructor")
+/**
+ * 横拖换步数：只跟「离按下点的总位移」和「一格多宽」有关，与这一笔收到多少个 MOVE 事件无关。
+ *
+ * 单独拎出来是为了能直接单测：同一个总位移，拆成 1 次 MOVE 和拆成 4 次 MOVE 必须算出同一个步数
+ * —— 这正是「慢划多吃字符」那个缺陷的判据（旧实现每跨一格就把锚点挪到手指处，于是事件越密删得越多）。
+ */
+internal object DragSteps {
+    /** 整数格截断，向零取整；右移为负。 */
+    fun of(dx: Float, step: Float): Int {
+        if (step <= 0f) return 0
+        return (dx / step).toInt()
+    }
+}
+
 class KeyboardView(
     context: Context,
     palette: Palette,
@@ -316,7 +330,9 @@ class KeyboardView(
                         // 上划清空要它撤销，左划删一词要按那一刻的边界算这个词有多长
                         if (flickable(Key.Backspace)) listener.onBackspaceDown()
                         listener.onKey(Key.Backspace)
-                        timer.postDelayed(repeatBackspace, REPEAT_DELAY_MS)
+                        // 开着「删词」时不排连删：这一笔的删除量只由横向位移决定，
+                        // 否则按住越久、计时器多删几下，结果就又变成「看时间」了
+                        if (!settings.flickDeleteWord) timer.postDelayed(repeatBackspace, REPEAT_DELAY_MS)
                         // 左拖删词：要设置开着才记落点，否则这一笔与原来一样
                         if (settings.flickDeleteWord) {
                             deletePointer = pointer
@@ -650,6 +666,10 @@ class KeyboardView(
         val dx = event.getX(at) - deleteAnchorX
         val dy = event.getY(at) - deleteAnchorY
         val step = metrics.density * DELETE_STEP_DP
+        // 手指一横向挪开就停掉连删：从这一刻起删除量只跟位移有关
+        if (!deleteWords && abs(dx) > abs(dy) && abs(dx) > step * 0.25f) {
+            timer.removeCallbacks(repeatBackspace)
+        }
         if (!deleteWords) {
             if (dx > -step || abs(dx) <= abs(dy)) return
             deleteWords = true
@@ -683,7 +703,7 @@ class KeyboardView(
      * 空格横滑挪光标与删除键左拖（删词 / 右滑放回）共用这一份换算，两处手感才一致：
      * 同样的格宽、同样的整格截断、同样在调用方把锚点递进 `anchor += steps * step`。
      */
-    private fun horizontalSteps(dx: Float, step: Float): Int = (dx / step).toInt()
+    private fun horizontalSteps(dx: Float, step: Float): Int = DragSteps.of(dx, step)
 
     private fun release() {
         pressed.clear()
