@@ -577,7 +577,10 @@ class Composer(private val engine: Engine, private val host: Host) {
             if (!composing) return
             if (preeditBefore.length <= preedit.length) return
             val removed = preeditBefore.substring(preedit.length)
-            if (removed.isNotEmpty()) apply(engine.cleared(removed))
+            if (removed.isNotEmpty()) {
+                preeditUndo = removed
+                apply(engine.cleared(removed))
+            }
             return
         }
         val before = dragBefore ?: return
@@ -776,6 +779,15 @@ class Composer(private val engine: Engine, private val host: Host) {
         connection.beginBatchEdit()
         dropStalePreedit(connection)
         if (frame.replace > 0) connection.deleteSurroundingText(frame.replace, 0)
+        val undo = preeditUndo
+        if (undo != null && frame.commit == undo) {
+            // 撤销的是组句里被拖删的拼音：打回预编辑继续组句，不提交到正文
+            preeditUndo = null
+            val restored = preedit + undo
+            connection.setComposingText(restored, 1)
+            preedit = restored
+            return
+        }
         if (frame.commit.isNotEmpty()) connection.commitText(frame.commit, 1)
         if (frame.preedit.isNotEmpty()) {
             connection.setComposingText(frame.preedit, 1)
@@ -908,6 +920,9 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     /** 拖删按下那一刻的预编辑拼音（没在组句时为 null）；松手时同样做差，组句也要给撤销。 */
     private var dragPreeditBefore: String? = null
+
+    /** 组句拖删后待放回的拼音：点「撤销」时这些字母要打回预编辑，不能提交到正文。 */
+    private var preeditUndo: String? = null
 
     /** 删一词时往回看多少字：一个词不会有这么长，够用来找到边界就行。 */
         private const val MAX_WORD = 200
