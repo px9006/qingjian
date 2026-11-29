@@ -571,6 +571,15 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 候选条上给「撤销」，与上划清空、下滑删整行一致；右滑放回去的部分已经扣掉。
      */
     fun endDeleteDrag() {
+        // 组句（未上屏）：删的是拼音，和预编辑做差，差出来的字母记一条「撤销」
+        dragPreeditBefore?.let { preeditBefore ->
+            dragPreeditBefore = null
+            if (!composing) return
+            if (preeditBefore.length <= preedit.length) return
+            val removed = preeditBefore.substring(preedit.length)
+            if (removed.isNotEmpty()) apply(engine.cleared(removed))
+            return
+        }
         val before = dragBefore ?: return
         dragBefore = null
         // 拖删只从光标前往回删，松手时剩下的应当是原文的前缀，差出来的尾巴就是这一笔删掉的
@@ -648,6 +657,7 @@ class Composer(private val engine: Engine, private val host: Host) {
     fun beginDeleteDrag() {
         dragDeleted.clear()
         // 基线要用「按下那一刻」的全文：按下那一下已经删掉一个字，进拖删模式时再取就漏了它
+        dragPreeditBefore = if (composing) preedit else null
         dragBefore = beforeBackspace ?: if (composing) null else host.connection?.getTextBeforeCursor(MAX_CLEAR, 0)?.toString()
     }
 
@@ -895,6 +905,9 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     /** 拖删按下那一刻光标前的全文；松手时拿它和现状做差，差出来的就是这一笔删掉的上屏文字。 */
     private var dragBefore: String? = null
+
+    /** 拖删按下那一刻的预编辑拼音（没在组句时为 null）；松手时同样做差，组句也要给撤销。 */
+    private var dragPreeditBefore: String? = null
 
     /** 删一词时往回看多少字：一个词不会有这么长，够用来找到边界就行。 */
         private const val MAX_WORD = 200

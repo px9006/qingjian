@@ -180,12 +180,6 @@ class KeyboardView(
     private var deleteWords = false
 
     /**
-     * 这一笔已经应用过的步数。锚点固定在按下点，「该删几步」只由手指离按下点的总位移决定，
-     * 与采样密度、划得多快无关；用这个计数对账，就不会因为 MOVE 事件多而多删。
-     */
-    private var deleteApplied = 0
-
-    /**
      * 可能是划键的那根手指与它落下的键（[Key.flick]，开着「上滑输入」时）；-1 是没在看。
      * 往某个方向划够 [FLICK_DP] 且一路都在那个方向的扇形里（[FLICK_SLOPE]）就 [flickArmed]，
      * 抬手做这个键在那个方向上声明的事，不出键本身、也不算滑行；中途偏出扇形就 [flickBroken]，
@@ -351,7 +345,6 @@ class KeyboardView(
                             deleteAnchorX = event.getX(index)
                             deleteAnchorY = event.getY(index)
                             deleteWords = false
-                            deleteApplied = 0
                         }
                     }
 
@@ -414,7 +407,6 @@ class KeyboardView(
                     if (deletedWords) listener.onEndDeleteDrag()
                     deletePointer = -1
                     deleteWords = false
-                    deleteApplied = 0
                 }
                 val spoke = pointer == spacePointer && voiceMode
                 if (pointer == spacePointer) {
@@ -679,12 +671,10 @@ class KeyboardView(
         val dx = event.getX(at) - deleteAnchorX
         val dy = event.getY(at) - deleteAnchorY
         val step = metrics.density * DELETE_STEP_DP
-        // 连删只在真正进入拖删那一刻停掉；抖动（还没越过 slop）一律留给长按，
-        // 否则手指按着轻轻晃几像素就把长按掐死，只剩一下退格。
-        val slop = metrics.density * DRAG_SLOP_DP
+        // 与空格滑动同一套：横向滑开一格、且明显是横着走，才算进「拖删」
         if (!deleteWords) {
-            // 抖动容差：横向没越过 slop，或没有明显横向为主，都还当长按
-            if (-dx < slop || abs(dx) <= abs(dy) * DRAG_SLOPE) return
+            if (!settings.flickDeleteWord) return
+            if (abs(dx) <= step || abs(dx) <= abs(dy)) return
             deleteWords = true
             flickBroken = true
             flickArmed = false
@@ -692,29 +682,25 @@ class KeyboardView(
             Haptics.hold(context)
             listener.onBeginDeleteDrag()
         }
-        // 只认「手指离按下点多远」：该删或该放回几步由总位移算出来，再和已经做过的步数对账。
-        // 锚点固定在按下点，所以慢划（MOVE 很密）不会多删、快划（MOVE 很少）也不会少删，
-        // 删除量只跟距离有关，跟划多快、采样多少无关。
-        // 步数只由「离按下点的总位移」决定；再夹一个上限，免得一甩手把整段删光
-        // （手指正常滑动也就一两格的幅度，滑出去老远不该按整段算）。
-        // 不设封顶：删多少完全由滑过的距离决定（一格一段），手指滑多远就删多少
-        val wanted = -horizontalSteps(dx, step)
-        var changed = false
-        while (deleteApplied < wanted) {
-            val ok = listener.onDeleteStep(
-                settings.flickDeleteByCharChinese,
-                settings.flickDeleteByCharEnglish,
-            )
-            if (!ok) break
-            deleteApplied++
-            changed = true
+        // 进模式之后每滑过一格做一件事：往左删一段、往右放回一段；锚点按做过的步数推进，
+        // 所以「做多少」只由滑过的距离决定，与 MOVE 采样密度、按住多久都无关。
+        val steps = horizontalSteps(dx, step)
+        if (steps == 0) return
+        deleteAnchorX += steps * step
+        Haptics.tap(context)
+        if (steps < 0) {
+            repeat(-steps) {
+                val ok = listener.onDeleteStep(
+                    settings.flickDeleteByCharChinese,
+                    settings.flickDeleteByCharEnglish,
+                )
+                if (!ok) return
+            }
+        } else {
+            repeat(steps) {
+                if (!listener.onRestoreWord()) return
+            }
         }
-        while (deleteApplied > wanted) {
-            if (!listener.onRestoreWord()) break
-            deleteApplied--
-            changed = true
-        }
-        if (changed) Haptics.tap(context)
     }
 
     /**
@@ -739,7 +725,6 @@ class KeyboardView(
         voiceMode = false
         deletePointer = -1
         deleteWords = false
-        deleteApplied = 0
         longPressPointer = -1
         if (choicePopup.showing) choicePopup.finish()
     }
@@ -781,14 +766,5 @@ class KeyboardView(
 
         /** 删除键上左拖时，滑过这么多 dp 删掉光标前一个字词（与 [CURSOR_STEP_DP] 同一套手感）。 */
         const val DELETE_STEP_DP = 14f
-
-        /**
-         * 进入「拖删」要越过的横向抖动：手指按着不动也会左右晃几像素，
-         * 小于这个距离一律当长按连删，不做拖删（真机抖动一般 2~4dp，留到 8dp）。
-         */
-        const val DRAG_SLOP_DP = 8f
-
-        /** 横向要比纵向大这么多倍才算拖删，斜着划不算（1.5 ≈ 56° 以内）。 */
-        const val DRAG_SLOPE = 2f
     }
 }
