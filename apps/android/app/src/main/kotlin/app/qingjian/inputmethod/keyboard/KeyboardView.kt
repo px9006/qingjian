@@ -99,6 +99,9 @@ class KeyboardView(
 
         /** 删除键上往左划：删掉光标前的一个词。 */
         fun onDeleteWord(): Boolean
+
+    /** 一笔拖删结束（松手）：壳把这一笔净删掉的上屏文字记成一条「撤销」。 */
+    fun onEndDeleteDrag()
     }
 
     private val metrics = KeyboardMetrics(
@@ -330,9 +333,9 @@ class KeyboardView(
                         // 上划清空要它撤销，左划删一词要按那一刻的边界算这个词有多长
                         if (flickable(Key.Backspace)) listener.onBackspaceDown()
                         listener.onKey(Key.Backspace)
-                        // 开着「删词」时不排连删：这一笔的删除量只由横向位移决定，
-                        // 否则按住越久、计时器多删几下，结果就又变成「看时间」了
-                        if (!settings.flickDeleteWord) timer.postDelayed(repeatBackspace, REPEAT_DELAY_MS)
+                        // 连删照常排（长按退格要能一直删）；一旦手指横向开始拖删，
+                        // 由 trackDelete 把计时器掐掉，删除量改由位移决定
+                        timer.postDelayed(repeatBackspace, REPEAT_DELAY_MS)
                         // 左拖删词：要设置开着才记落点，否则这一笔与原来一样
                         if (settings.flickDeleteWord) {
                             deletePointer = pointer
@@ -399,6 +402,7 @@ class KeyboardView(
                 val movedCursor = pointer == spacePointer && cursorMode
                 val deletedWords = pointer == deletePointer && deleteWords
                 if (pointer == deletePointer) {
+                    if (deletedWords) listener.onEndDeleteDrag()
                     deletePointer = -1
                     deleteWords = false
                     deleteApplied = 0

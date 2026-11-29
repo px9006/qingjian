@@ -733,6 +733,7 @@ class QingjianInputMethodService :
     override fun onDeleteLine() = composer.deleteLine()
 
     override fun onDeleteWord() = composer.deleteWord()
+    override fun onEndDeleteDrag() = composer.endDeleteDrag()
 
     override fun onBeginDeleteDrag() = composer.beginDeleteDrag()
 

@@ -520,7 +520,7 @@ class Composer(private val engine: Engine, private val host: Host) {
             onKey(Key.Backspace)
             // 组句里退一格：拼音行的末字少了才是真删掉了
             if (preedit.length < before.length) {
-                dragDeleted.addLast(before.takeLast(1))
+                dragDeleted.addLast(Deleted(before.takeLast(1), composing = true))
                 return true
             }
             return false
@@ -534,7 +534,7 @@ class Composer(private val engine: Engine, private val host: Host) {
         beforeBackspace = null
         if (swallowed) {
             // 按下那一下已经把这一段删掉了，这一笔不再删，但它得记下来，否则回滑放不回去
-            first?.let { dragDeleted.addLast(it.toString()) }
+            first?.let { dragDeleted.addLast(Deleted(it.toString(), composing = false)) }
             return first != null
         }
         if (remaining.isEmpty()) return false
@@ -545,9 +545,26 @@ class Composer(private val engine: Engine, private val host: Host) {
         // 按下的那一下已经删掉的字也算进这一笔：它就是这一段的最后一个字，
         // 不记的话往回滑只放得回剩下的部分（`four` 删成 `fou`）
         val head = first?.takeIf { engine.isWordChar(it) }?.toString().orEmpty()
-        dragDeleted.addLast(head + removed)
+        dragDeleted.addLast(Deleted(head + removed, composing = false))
         if (removed.isNotEmpty()) apply(engine.cleared(removed))
         return head.isNotEmpty() || removed.isNotEmpty()
+    }
+
+    /**
+     * 拖删这一笔结束（松手）：这一笔从已上屏文字里净删掉的那些，合成一条 `cleared`，
+     * 候选条上给「撤销」，与上划清空、下滑删整行一致；右滑放回去的部分已经扣掉。
+     */
+    fun endDeleteDrag() {
+        val before = dragBefore ?: return
+        dragBefore = null
+        // 拖删只从光标前往回删，松手时剩下的应当是原文的前缀，差出来的尾巴就是这一笔删掉的
+        val now = host.connection?.getTextBeforeCursor(MAX_CLEAR, 0)?.toString().orEmpty()
+        if (before == now) return
+        // 删是从光标前往回删的：剩下的应当是原文的前缀，前缀之后那一段就是这一笔删掉的
+        if (!before.startsWith(now)) return
+        val removed = before.substring(now.length)
+        if (removed.isEmpty()) return
+        apply(engine.cleared(removed))
     }
 
     /**
@@ -557,19 +574,23 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 用尽这一笔删掉的段数后返回 `false`，调用方就不再往回滑了。
      */
     fun restoreWord(): Boolean {
-        val text = dragDeleted.removeLastOrNull() ?: return false
-        if (text.isEmpty()) return false
-        if (composing) {
-            text.forEach { apply(engine.push(it.code)) }
+        val entry = dragDeleted.removeLastOrNull() ?: return false
+        if (entry.text.isEmpty()) return false
+        // 当初是组句里的拼音：重新打回去继续组句，别直接上屏
+        if (entry.composing) {
+            entry.text.forEach { apply(engine.push(it.code)) }
             return true
         }
-        host.connection?.commitText(text, 1)
+        // 当初就是上屏文字：原样提交回光标处
+        host.connection?.commitText(entry.text, 1)
         return true
     }
 
     /** 左拖删词的手势开始：清掉上一笔的账，往回滑只回滚这一笔删掉的。 */
     fun beginDeleteDrag() {
         dragDeleted.clear()
+        // 基线要用「按下那一刻」的全文：按下那一下已经删掉一个字，进拖删模式时再取就漏了它
+        dragBefore = beforeBackspace ?: if (composing) null else host.connection?.getTextBeforeCursor(MAX_CLEAR, 0)?.toString()
     }
 
     /** 组句中光标被点到别处：敲的字母原样落下，不留带 ' 的显示形式。 */
@@ -809,7 +830,13 @@ class Composer(private val engine: Engine, private val host: Host) {
         private const val MAX_LINE = 4000
 
         /** 左拖删词这一笔已经删掉的段，往回滑时按它一段一段放回去（见 [restoreWord]）。 */
-    private val dragDeleted = ArrayDeque<String>()
+    /** 左拖删掉的一段；[composing] 记的是它当初是不是组句里的拼音，放回时照原样还回去。 */
+    private data class Deleted(val text: String, val composing: Boolean)
+
+    private val dragDeleted = ArrayDeque<Deleted>()
+
+    /** 拖删按下那一刻光标前的全文；松手时拿它和现状做差，差出来的就是这一笔删掉的上屏文字。 */
+    private var dragBefore: String? = null
 
     /** 删一词时往回看多少字：一个词不会有这么长，够用来找到边界就行。 */
         private const val MAX_WORD = 200
