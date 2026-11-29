@@ -100,6 +100,12 @@ class KeyboardView(
         /** 删除键上往左划：删掉光标前的一个词。 */
         fun onDeleteWord(): Boolean
 
+    /**
+     * 拖删一步。[byCharChinese] / [byCharEnglish] 是「逐字」开关，按被删字符的语种取用。
+     * 返回 false 表示这一步什么都没删（到光标头了），调用方停下。
+     */
+    fun onDeleteStep(byCharChinese: Boolean, byCharEnglish: Boolean): Boolean
+
     /** 一笔拖删结束（松手）：壳把这一笔净删掉的上屏文字记成一条「撤销」。 */
     fun onEndDeleteDrag()
     }
@@ -692,7 +698,11 @@ class KeyboardView(
         val wanted = raw.coerceIn(-DRAG_MAX_STEPS, DRAG_MAX_STEPS)
         var changed = false
         while (deleteApplied < wanted) {
-            if (!listener.onDeleteWord()) break
+            val ok = listener.onDeleteStep(
+                settings.flickDeleteByCharChinese,
+                settings.flickDeleteByCharEnglish,
+            )
+            if (!ok) break
             deleteApplied++
             changed = true
         }

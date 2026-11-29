@@ -19,6 +19,22 @@ import kotlin.math.abs
  * 输入逻辑：把键盘的键翻成 Engine 操作，把帧落到输入框（组句文本）上，再让 [Host] 重画。
  * 不碰视图，也不管服务的生命周期。
  */
+/**
+ * 拖删一步该退「一个字」还是「一个词」。
+ *
+ * 中文和英文各配一个开关：汉字（含扩展区、兼容区）看 [byCharChinese]，其余（英文字母、数字、
+ * 下划线串）看 [byCharEnglish]；两个都关就是按段删 —— 这与原来的行为一致。
+ */
+internal object DeleteStep {
+    fun isCjk(ch: Char): Boolean {
+        val code = ch.code
+        return code in 0x3400..0x4DBF || code in 0x4E00..0x9FFF || code in 0xF900..0xFAFF
+    }
+
+    fun byChar(target: Char, byCharChinese: Boolean, byCharEnglish: Boolean): Boolean =
+        if (isCjk(target)) byCharChinese else byCharEnglish
+}
+
 class Composer(private val engine: Engine, private val host: Host) {
     private val handler = Handler(Looper.getMainLooper())
 
@@ -565,6 +581,48 @@ class Composer(private val engine: Engine, private val host: Host) {
         val removed = before.substring(now.length)
         if (removed.isEmpty()) return
         apply(engine.cleared(removed))
+    }
+
+    /**
+     * 拖删的一步：按被删内容的语种决定逐字还是按段。
+     *
+     * [byCharChinese] 管汉字/组句拼音，[byCharEnglish] 管英文与数字；都关着就是「一个词算一步」。
+     * 光标前是空白时先吃掉这段空白（与 [deleteWord] 一致）。
+     */
+    fun deleteStep(byCharChinese: Boolean, byCharEnglish: Boolean): Boolean {
+        if (composing) {
+            // 组句里本来就是一个字母一步；「中文逐字」关掉时退一个音节
+            return if (byCharChinese) deleteChar() else deleteWord()
+        }
+        val connection = host.connection ?: return false
+        val remaining = connection.getTextBeforeCursor(MAX_WORD, 0)?.toString().orEmpty()
+        if (remaining.isEmpty()) return false
+        val target = remaining.last()
+        return if (DeleteStep.byChar(target, byCharChinese, byCharEnglish)) deleteChar() else deleteWord()
+    }
+
+    /**
+     * 拖删走「逐字」时的一步：只退一个字符，不按词边界。
+     *
+     * 组句里退一个拼音字母；否则删光标前一个字符。删掉的内容照样压进 [dragDeleted]，
+     * 往回滑可以原样放回；松手时按前缀差记「撤销」。
+     */
+    fun deleteChar(): Boolean {
+        if (composing) {
+            val before = preedit
+            onKey(Key.Backspace)
+            if (preedit.length < before.length) {
+                dragDeleted.addLast(Deleted(before.takeLast(1), composing = true))
+                return true
+            }
+            return false
+        }
+        val connection = host.connection ?: return false
+        val remaining = connection.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        if (remaining.isEmpty()) return false
+        connection.deleteSurroundingText(1, 0)
+        dragDeleted.addLast(Deleted(remaining, composing = false))
+        return true
     }
 
     /**
