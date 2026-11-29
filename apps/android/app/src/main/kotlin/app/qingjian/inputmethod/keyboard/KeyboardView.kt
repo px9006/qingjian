@@ -154,6 +154,12 @@ class KeyboardView(
     private var deleteWords = false
 
     /**
+     * 这一笔已经应用过的步数。锚点固定在按下点，「该删几步」只由手指离按下点的总位移决定，
+     * 与采样密度、划得多快无关；用这个计数对账，就不会因为 MOVE 事件多而多删。
+     */
+    private var deleteApplied = 0
+
+    /**
      * 可能是划键的那根手指与它落下的键（[Key.flick]，开着「上滑输入」时）；-1 是没在看。
      * 往某个方向划够 [FLICK_DP] 且一路都在那个方向的扇形里（[FLICK_SLOPE]）就 [flickArmed]，
      * 抬手做这个键在那个方向上声明的事，不出键本身、也不算滑行；中途偏出扇形就 [flickBroken]，
@@ -317,6 +323,7 @@ class KeyboardView(
                             deleteAnchorX = event.getX(index)
                             deleteAnchorY = event.getY(index)
                             deleteWords = false
+                            deleteApplied = 0
                         }
                     }
 
@@ -378,6 +385,7 @@ class KeyboardView(
                 if (pointer == deletePointer) {
                     deletePointer = -1
                     deleteWords = false
+                    deleteApplied = 0
                 }
                 val spoke = pointer == spacePointer && voiceMode
                 if (pointer == spacePointer) {
@@ -650,29 +658,23 @@ class KeyboardView(
             timer.removeCallbacks(repeatBackspace)
             Haptics.hold(context)
             listener.onBeginDeleteDrag()
-            // 进「删词」这一下只删一个词：锚点挪到当前手指位置，已经滑过的这段距离
-            // 不再折算成好几步 —— 否则快速左划一下，第一个够格的 MOVE 事件里 dx 已有两三格，
-            // 一下子删掉两三个词（设置里写的是删一个）
-            deleteAnchorX = event.getX(at)
+        }
+        // 只认「手指离按下点多远」：该删或该放回几步由总位移算出来，再和已经做过的步数对账。
+        // 锚点固定在按下点，所以慢划（MOVE 很密）不会多删、快划（MOVE 很少）也不会少删，
+        // 删除量只跟距离有关，跟划多快、采样多少无关。
+        val wanted = -horizontalSteps(dx, step)
+        var changed = false
+        while (deleteApplied < wanted) {
             listener.onDeleteWord()
-            return
+            deleteApplied++
+            changed = true
         }
-        // 左移是删、右移是放回，两边都按滑过的距离折算步数（与空格横滑同一份换算）
-        val steps = -horizontalSteps(dx, step)
-        if (steps > 0) {
-            deleteAnchorX -= steps * step
-            Haptics.tap(context)
-            repeat(steps) { listener.onDeleteWord() }
-        } else if (steps < 0) {
-            // 回滚量同样按距离算；已经放完的再往右滑不占格 —— 不然攒下一堆右移的账，
-            // 回头往左拖要先空走这段才重新开始删
-            var restored = 0
-            repeat(-steps) { if (listener.onRestoreWord()) restored++ }
-            if (restored > 0) {
-                deleteAnchorX += restored * step
-                Haptics.tap(context)
-            }
+        while (deleteApplied > wanted) {
+            if (!listener.onRestoreWord()) break
+            deleteApplied--
+            changed = true
         }
+        if (changed) Haptics.tap(context)
     }
 
     /**
@@ -697,6 +699,7 @@ class KeyboardView(
         voiceMode = false
         deletePointer = -1
         deleteWords = false
+        deleteApplied = 0
         longPressPointer = -1
         if (choicePopup.showing) choicePopup.finish()
     }
