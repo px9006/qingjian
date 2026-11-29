@@ -676,12 +676,12 @@ class KeyboardView(
         val dx = event.getX(at) - deleteAnchorX
         val dy = event.getY(at) - deleteAnchorY
         val step = metrics.density * DELETE_STEP_DP
-        // 手指一横向挪开就停掉连删：从这一刻起删除量只跟位移有关
-        if (!deleteWords && abs(dx) > abs(dy) && abs(dx) > step * 0.25f) {
-            timer.removeCallbacks(repeatBackspace)
-        }
+        // 连删只在真正进入拖删那一刻停掉；抖动（还没越过 slop）一律留给长按，
+        // 否则手指按着轻轻晃几像素就把长按掐死，只剩一下退格。
+        val slop = metrics.density * DRAG_SLOP_DP
         if (!deleteWords) {
-            if (dx > -step || abs(dx) <= abs(dy)) return
+            // 抖动容差：横向没越过 slop，或没有明显横向为主，都还当长按
+            if (-dx < slop || abs(dx) <= abs(dy) * DRAG_SLOPE) return
             deleteWords = true
             flickBroken = true
             flickArmed = false
@@ -781,5 +781,14 @@ class KeyboardView(
 
         /** 一次拖动最多删/放回几步：手指正常幅度一两格，甩到屏幕另一头也不该整段清空。 */
         const val DRAG_MAX_STEPS = 3
+
+        /**
+         * 进入「拖删」要越过的横向抖动：手指按着不动也会左右晃几像素，
+         * 小于这个距离一律当长按连删，不做拖删（真机抖动一般 2~4dp，留到 8dp）。
+         */
+        const val DRAG_SLOP_DP = 8f
+
+        /** 横向要比纵向大这么多倍才算拖删，斜着划不算（1.5 ≈ 56° 以内）。 */
+        const val DRAG_SLOPE = 2f
     }
 }
