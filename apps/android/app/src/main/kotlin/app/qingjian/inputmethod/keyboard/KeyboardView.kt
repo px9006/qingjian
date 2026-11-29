@@ -108,6 +108,9 @@ class KeyboardView(
 
     /** 一笔拖删结束（松手）：壳把这一笔净删掉的上屏文字记成一条「撤销」。 */
     fun onEndDeleteDrag()
+
+    /** 当前是不是在组句（预编辑还没上屏）：拖删的步数上限要对两种情况分开算。 */
+    fun preeditActive(): Boolean
     }
 
     private val metrics = KeyboardMetrics(
@@ -694,8 +697,8 @@ class KeyboardView(
         // 删除量只跟距离有关，跟划多快、采样多少无关。
         // 步数只由「离按下点的总位移」决定；再夹一个上限，免得一甩手把整段删光
         // （手指正常滑动也就一两格的幅度，滑出去老远不该按整段算）。
-        val raw = -horizontalSteps(dx, step)
-        val wanted = raw.coerceIn(-DRAG_MAX_STEPS, DRAG_MAX_STEPS)
+        // 不设封顶：删多少完全由滑过的距离决定（一格一段），手指滑多远就删多少
+        val wanted = -horizontalSteps(dx, step)
         var changed = false
         while (deleteApplied < wanted) {
             val ok = listener.onDeleteStep(
@@ -778,9 +781,6 @@ class KeyboardView(
 
         /** 删除键上左拖时，滑过这么多 dp 删掉光标前一个字词（与 [CURSOR_STEP_DP] 同一套手感）。 */
         const val DELETE_STEP_DP = 14f
-
-        /** 一次拖动最多删/放回几步：手指正常幅度一两格，甩到屏幕另一头也不该整段清空。 */
-        const val DRAG_MAX_STEPS = 3
 
         /**
          * 进入「拖删」要越过的横向抖动：手指按着不动也会左右晃几像素，
