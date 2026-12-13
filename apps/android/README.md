@@ -15,7 +15,7 @@ Kotlin 的 `InputMethodService` 壳 + Rust 的 `libqingjian_android.so`。Androi
 - `app/`：Android 应用模块，包名 `app.qingjian.inputmethod`，按职责分包，同一职能的再分子包：
   - `core/`：JNI 封装（`Native` / `Engine`，「青简翻译」用的轻量句柄 `TranslationEngine`）与首次启动解随包数据（`BundledData`）；`frame/` 帧的数据类，`strip/` 画好的一帧候选条（位图 + 分界 + 可点区域），
     `store/` 不要句柄的数据（面板目录、剪贴板与常用语、双拼方案、主题与预览图、统计、生词本）。
-  - `service/`：`QingjianInputMethodService` 只管生命周期、设置与视图，`InputPanel` 拼出整块视图；
+  - `service/`：`QingjianInputMethodService` 只管生命周期、设置与视图，`InputPanel` 拼出整块视图，`GameMode` 游戏键盘（`GameFrame` 是它的浮层），`CloudServices` 把云联想、释义兜底、快捷翻译与语音识别的配置交给引擎；
     `input/` 是输入逻辑：`Composer`（键 → Engine 操作 → 输入框）、`Language` 输入语言、`EditorKind` 哪些输入框不过引擎、`EnterLabel` 回车键文字。
   - `keyboard/`：自绘键盘。`KeyboardView` 管触摸，`SideColumn` 九宫格拼音列，`BottomActionsView` 全面屏底部操作条，`Haptics` 震动，`SwipeTrail` 一笔滑行的判定、轨迹与交 Rust 的 JSON；
     `layout/` 键位与排版（`Key`、`KeyboardLayout` 键位表、`KeyboardMetrics`），`paint/` 绘制（`KeyPainter`、`KeyIcons`）。
@@ -26,12 +26,12 @@ Kotlin 的 `InputMethodService` 壳 + Rust 的 `libqingjian_android.so`。Androi
     `VoicePanel` 是说话时盖上的语音面板。
   - `voice/`：语音输入。`VoiceInput` 是唯一入口（长按空格、工具栏话筒、底栏语音键），`VoiceRecognizer` 识别方式的接口（占位 `UnavailableRecognizer`、Rust 侧识别方 `EngineRecognizer`），`MicrophonePermissionActivity` 代输入法申请录音权限，`VoiceConfig` 是「语音识别」页的配置（识别服务、计费方式、密钥密文，与云端大模型分开存）。
   - `translate/`：快捷翻译，翻译条 `TranslateBar` 与流程 `QuickTranslate`；系统文字选择菜单的「青简翻译」`ProcessTextActivity`；`cloud/` 是云端配置、密钥（Android Keystore）与当前网络（`Network`，「只在 Wi-Fi 下使用」）。
-  - `clipboard/`：系统剪贴板的监听与图片的 content:// 出口。
+  - `clipboard/`：系统剪贴板的监听与图片的 content:// 出口；`verification/` 管理复制验证码的临时提示。
   - `candidates/`：键盘上方那一条。`CandidateBarView` 在三种样子之间切：`CandidateStrip` 候选（贴 `StripSource` 给的位图，拼音行钉住、候选随滚动）、
     `Toolbar` 工具栏（浮在键盘上的圆角卡片，面板表头同样是浮起卡片）、`ResizeHandle` 调高度手柄。
   - `popup/`：`ChoicePopup` 长按气泡，候选条（译词）与数字键（字母 / 数字）共用。
-  - `settings/`：`Settings` 设置快照、`BottomAction` 与工具栏能放的 `ToolbarTool`；App 各页分三块：`home/` 启动页（`MainActivity` + 三个 `AppPage`：`HomePage` / `VocabularyPage` / `MePage`），
-    `page/` 二级页（`KeyboardSettingsActivity` / `AppearanceActivity` / `DictionariesActivity` / `StatsActivity` / `AdvancedActivity` / `AboutActivity` / `VoiceSettingsActivity` 继承 `PageActivity`），`widget/` 控件积木（`SettingsWidgets`、`TabBar`、`Wash` 渐变底、`BarChart` 柱状图、`ThemePreview` 主题预览）。
+  - `settings/`：`Settings` 设置快照、`BottomAction` 与工具栏能放的 `ToolbarTool`；App 各页分三块：`home/` 启动页（`MainActivity` 只有 `HomePage` 一页，另有生词本的 `VocabularyPage`），
+    `page/` 二级页（`InputSettingsActivity` / `CandidatesActivity` / `KeyboardSettingsActivity` / `AppearanceActivity` / `DictionariesActivity` / `StatsActivity` / `AdvancedActivity` / `AboutActivity` / `VoiceSettingsActivity` 等继承 `PageActivity`；`VocabularyActivity` 装生词本），`widget/` 控件积木（`SettingsWidgets`、`Screen` 大标题可收起的一屏、`Sheet` 底部选项单（单选、多选、填字、确认、动作列表）、`Notice` 屏幕中间的提示条、`Slider` 滑杆、`Wash` 纯色底、`BarChart` 柱状图、`ThemePreview` 主题预览）。App 的控件都自己画，不用安卓原生的对话框、开关与提示。
 
 ## 构建
 
@@ -44,11 +44,12 @@ echo "sdk.dir=$HOME/Library/Android/sdk" > apps/android/local.properties
 
 cd apps/android
 ./gradlew installDebug        # 编 .so、放随包数据、打包、装到连着的设备
+./gradlew installDebug -PsideBySide  # 手机上装着发版签名的包时并排装（包名多 .dev、叫「青简测试」），不用卸载、不丢数据
 adb logcat -s qingjian        # Rust 侧日志
 ```
 
 `preBuild` 之前会跑两个任务：`cargoNdk`（`cargo ndk` 编 arm64-v8a 的 release `.so`）与 `stageData`
-（`data/generated/` 有 `dict.qj` 就带产品数据，没有退回 `assets/sample/` 样例）。只编 arm64。
+（`data/generated/` 有 `dict.qj` 就带产品数据，没有退回 `assets/sample/` 样例）。默认只编 arm64；模拟器可传 `-PandroidAbis=x86_64`。
 
 装好后打开「青简」，按页面上两步启用并切换输入法。
 

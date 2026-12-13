@@ -1,5 +1,7 @@
 //! 叶子节点：文字、图标、拼音行、译文。绑定取不到数据时不产出节点。
 
+use std::ops::Range;
+
 use bamboo_slip::taffy::{Dimension, NodeId, Style};
 
 use super::layout_style;
@@ -7,7 +9,7 @@ use super::{Builder, Context};
 use crate::frame::{Preedit, PreeditStyle, Tone};
 use crate::theme::file::node::{BoxSpec, Direction, NodeKind, NodeSpec, ToneFilter};
 use bamboo_slip::RenderError;
-use bamboo_slip::{Decoration, Visual};
+use bamboo_slip::{Color, Decoration, Visual};
 
 impl Builder<'_> {
     pub(super) fn leaf(
@@ -23,6 +25,7 @@ impl Builder<'_> {
                 text,
                 font,
                 color,
+                diff,
                 stroke,
             } => {
                 let content = match (bind, text) {
@@ -33,11 +36,25 @@ impl Builder<'_> {
                 let Some(content) = content else {
                     return Ok(None);
                 };
-                let visual = Visual::Text {
-                    text: content.to_owned(),
-                    style: self
-                        .text_style(font, self.color(color, ctx))
-                        .stroked(self.stroke(stroke.as_ref(), ctx)),
+                let text_style = self
+                    .text_style(font, self.color(color, ctx))
+                    .stroked(self.stroke(stroke.as_ref(), ctx));
+                let ranges = match (bind.as_deref(), diff, ctx.row) {
+                    (Some("text"), Some(diff), Some(row)) if !row.row.diff.is_empty() => {
+                        Some((&row.row.diff, self.color(diff, ctx)))
+                    }
+                    _ => None,
+                };
+                let visual = match ranges {
+                    Some((ranges, diff)) => Visual::RichText {
+                        text: content.to_owned(),
+                        style: text_style,
+                        spans: spans(content.len(), ranges, text_style.color, diff),
+                    },
+                    None => Visual::Text {
+                        text: content.to_owned(),
+                        style: text_style,
+                    },
                 };
                 self.scene.node(style, visual, &[])?
             }
@@ -111,6 +128,13 @@ impl Builder<'_> {
                     }
                     children.push(child);
                 }
+                // 横排等场景保留译文槽位但当前候选无译文时，按字体实际行高占住一行，避免高度跳动（并随用户译文字号缩放）
+                if children.is_empty() && layout.height.is_none() {
+                    let line_height = self.theme.font_ref(font).line_height * self.scale;
+                    let mut strut = Style::default();
+                    strut.size.height = Dimension::length(line_height);
+                    children.push(self.scene.node(strut, Visual::Group, &[])?);
+                }
                 self.scene.node(
                     layout_style::flex(style, Direction::Row),
                     Visual::Group,
@@ -158,6 +182,7 @@ impl Builder<'_> {
                     .text_style(font, self.color(rest, ctx))
                     .stroked(stroke)
                     .decorated(Decoration::Underline),
+                PreeditStyle::Pinned => typed_style.decorated(Decoration::Underline),
                 PreeditStyle::Struck => self
                     .text_style(font, self.color(struck, ctx))
                     .stroked(stroke)
@@ -178,10 +203,16 @@ impl Builder<'_> {
             ..Style::default()
         };
         children.push(self.scene.node(spacer, Visual::Group, &[])?);
-        let caret_x = self
-            .text
-            .measure(&preedit.before_cursor(), &typed_style)
-            .width;
+        let text = preedit.text();
+        let caret_x = if preedit.cursor == 0 {
+            0.0
+        } else if preedit.cursor >= text.chars().count() {
+            self.text.measure(&text, &typed_style).width
+        } else {
+            self.text
+                .measure(&preedit.before_cursor(), &typed_style)
+                .width
+        };
         let caret_style = Style {
             position: bamboo_slip::taffy::Position::Absolute,
             inset: bamboo_slip::taffy::Rect {
@@ -198,12 +229,38 @@ impl Builder<'_> {
         };
         let visual = Visual::solid(self.color(&caret.color, ctx), 0.0);
         children.push(self.scene.node(caret_style, visual, &[])?);
-        self.scene.node(
+        // 各段字号相同，按敲的那段的样式一遍整形量出全部字符边界
+        let edges = self.text.char_edges(&text, &typed_style);
+        let row = self.scene.node(
             layout_style::flex(style, Direction::Row),
             Visual::Group,
             &children,
-        )
+        )?;
+        self.preedit_node = Some((row, edges));
+        Ok(row)
     }
+}
+
+/// 把差异范围铺成首尾相接盖满整段的片段：范围里是 `diff` 色，其余是 `plain` 色。
+fn spans(
+    len: usize,
+    ranges: &[Range<usize>],
+    plain: Color,
+    diff: Color,
+) -> Vec<(Range<usize>, Color)> {
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut at = 0;
+    for range in ranges.iter().filter(|range| range.end <= len) {
+        if range.start > at {
+            spans.push((at..range.start, plain));
+        }
+        spans.push((range.clone(), diff));
+        at = range.end;
+    }
+    if at < len {
+        spans.push((at..len, plain));
+    }
+    spans
 }
 
 /// 按 `senses`（前几个义项，按分隔数）与 `tones`（只要哪几种片段）挑出要画的片段，各带它属于第几个义项（前面有几个分隔）。
@@ -228,12 +285,30 @@ fn pick_segments<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_segments;
+    use bamboo_slip::Color;
+
+    use super::{pick_segments, spans};
     use crate::frame::Tone;
     use crate::theme::file::node::ToneFilter;
 
     fn texts(picked: Vec<(&(String, Tone), usize)>) -> Vec<&str> {
         picked.iter().map(|((text, _), _)| text.as_str()).collect()
+    }
+
+    /// 「事先一边输入中文整句」（30 字节）：「事先」「整句」和首选不同，其余是原色，片段首尾相接。
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn diff_spans_cover_the_whole_text() {
+        let plain = Color::rgb(0, 0, 0);
+        let diff = Color::rgb(255, 0, 0);
+        assert_eq!(
+            spans(30, &[0..6, 24..30], plain, diff),
+            [(0..6, diff), (6..24, plain), (24..30, diff)]
+        );
+        assert_eq!(
+            spans(30, &[24..30], plain, diff),
+            [(0..24, plain), (24..30, diff)]
+        );
     }
 
     #[test]

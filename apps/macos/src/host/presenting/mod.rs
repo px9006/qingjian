@@ -15,9 +15,62 @@ use super::cloud::cloud_candidate;
 use super::*;
 use qingjian_core::TraditionalVariant;
 use qingjian_core::candidate::arrows::Focus;
-use qingjian_platform::candidate_menu::{self, CandidateAction};
+use qingjian_platform::candidate_menu::{
+    self, CandidateAction, IndependentActionOutcome, IndependentInputContext,
+};
+use qingjian_platform::glyph_locale::TypedText;
+use qingjian_platform::input_indicator::input_indicator;
+
+/// 右键菜单一项做完：给用户看的一句话，以及「只上屏某个字」时要上屏的那个单字候选。
+pub struct CandidateActionDone {
+    pub notice: String,
+    pub picked: Option<Candidate>,
+}
 
 impl Host {
+    pub fn vietnamese_candidate_actions(&self, offset: usize) -> Vec<CandidateAction> {
+        let Some(candidate) = self
+            .session
+            .index_in_view(offset)
+            .and_then(|index| self.session.candidate(index))
+        else {
+            return Vec::new();
+        };
+        candidate_menu::independent_actions(
+            &self.engine,
+            &candidate,
+            self.vietnamese_candidate_context(),
+        )
+    }
+
+    /// 越南语候选不经过中文 Composition，权重使用带 `vi:` 前缀的独立学习键。
+    /// 返回提示与模型翻译需要的候选。
+    pub fn perform_vietnamese_candidate_action(
+        &mut self,
+        offset: usize,
+        action: CandidateAction,
+    ) -> Option<(IndependentActionOutcome, Candidate)> {
+        let index = self.session.index_in_view(offset)?;
+        let candidate = self.session.candidate(index)?;
+        let input = self.vietnamese.raw().to_owned();
+        let context = IndependentInputContext {
+            namespace: "vi",
+            input: &input,
+            translation_language: qingjian_core::Language::Chinese,
+        };
+        let outcome =
+            candidate_menu::perform_independent(action, &mut self.engine, &candidate, context)?;
+        Some((outcome, candidate))
+    }
+
+    fn vietnamese_candidate_context(&self) -> IndependentInputContext<'_> {
+        IndependentInputContext {
+            namespace: "vi",
+            input: self.vietnamese.raw(),
+            translation_language: qingjian_core::Language::Chinese,
+        }
+    }
+
     /// 右键菜单：视图里第 `offset` 格的候选能做哪几件事；那格没有候选给空。
     pub fn candidate_actions(&self, offset: usize) -> Vec<CandidateAction> {
         let Some(candidate) = self
@@ -34,13 +87,13 @@ impl Host {
         )
     }
 
-    /// 做右键菜单里的一项，返回给用户看的一句话；那格没有候选返回 `None`。
+    /// 做右键菜单里的一项，返回给用户看的一句话与可能的上屏候选；那格没有候选返回 `None`。
     /// 置顶 / 取消置顶改了配置里的短语，重读配置推给 Engine。
     pub fn perform_candidate_action(
         &mut self,
         offset: usize,
         action: CandidateAction,
-    ) -> Option<String> {
+    ) -> Option<CandidateActionDone> {
         let index = self.session.index_in_view(offset)?;
         let candidate = self.session.candidate(index)?;
         let phrases = self.settings.config().custom_phrases.clone();
@@ -56,7 +109,10 @@ impl Host {
             self.settings.reload();
             self.apply_config(false);
         }
-        Some(outcome.notice)
+        Some(CandidateActionDone {
+            notice: outcome.notice,
+            picked: outcome.picked,
+        })
     }
 
     /// 把用户手工输入的译文保存到个人释义表。
@@ -73,8 +129,24 @@ impl Host {
         self.candidate_translation = Some(CandidateTranslation {
             sequence,
             candidate,
+            independent_translation: None,
         });
         self.status = Some("模型正在重新生成译文…".to_owned());
+        self.await_prediction(None);
+    }
+
+    pub fn begin_independent_candidate_translation(
+        &mut self,
+        sequence: u64,
+        candidate: Candidate,
+        language: qingjian_core::Language,
+    ) {
+        self.candidate_translation = Some(CandidateTranslation {
+            sequence,
+            candidate,
+            independent_translation: Some(language),
+        });
+        self.status = Some("模型正在重新生成中文译词…".to_owned());
         self.await_prediction(None);
     }
 
@@ -142,6 +214,11 @@ impl Host {
         self.layout == LayoutMode::Horizontal && self.highlight_keys == HighlightKeys::LeftRight
     }
 
+    /// 候选窗口当前在光标上方倒着排（1 号在最底）：`↑` 往序号大的方向走、`↓` 往序号小的方向走。
+    pub fn candidates_reversed(&self) -> bool {
+        self.reverse_above && self.layout == LayoutMode::Vertical && self.window.reversed()
+    }
+
     /// 新一轮候选：每页格数取配置与窗口能画的行数中较小者，云端槽位数取配置。
     pub fn reset_session(&mut self, preedit: Option<Preedit>, candidates: Vec<Candidate>) {
         self.status = None;
@@ -196,7 +273,7 @@ impl Host {
                 let offset = i % size;
                 let labelled = columns == 0 || (first + i) / size == page;
                 let index = if labelled {
-                    (offset + 1).to_string()
+                    qingjian_platform::slot_label(offset)
                 } else {
                     String::new()
                 };
@@ -205,6 +282,7 @@ impl Host {
                         // 矩阵里的空位什么都不画；单行里的空位留着序号
                         index: if columns == 0 { index } else { String::new() },
                         text: String::new(),
+                        diff: Vec::new(),
                         code: None,
                         annotation: Vec::new(),
                         cloud: false,
@@ -215,9 +293,15 @@ impl Host {
                     candidate,
                     self.translation_pos,
                     self.aux_code_show,
+                    self.show_english_pronunciation,
                 );
                 row.index = index;
                 row.cloud = candidate.kind == CandidateKind::Cloud;
+                if self.candidate_diff_highlight
+                    && let Some(lead) = self.session.layout.candidate(0)
+                {
+                    row.diff = qingjian_core::differs_from_lead(lead, candidate);
+                }
                 row
             })
             .collect();
@@ -259,6 +343,9 @@ impl Host {
             mode: self.input_mode(),
             panel: None,
             keyboard,
+            reversed: false,
+            keep_annotation_line: self.engine.learning_language()
+                != qingjian_core::Language::Chinese,
         };
         self.window.show(frame, self.anchor);
     }
@@ -269,9 +356,18 @@ impl Host {
         let english = self.english_mode();
         qingjian_render::Mode {
             english,
+            input: input_indicator(english, self.vietnamese_mode()).to_owned(),
             traditional: general.traditional() != TraditionalVariant::Off,
             full_width: !english && general.full_width_punctuation,
             scheme: self.scheme_slot.scheme_name(general.scheme()),
+            locale: self.glyph_locale(),
         }
+    }
+
+    /// 显示面上汉字的地区字形，跟简繁输出走（英文、越南语也是：画的汉字只有状态字与中文译文）。
+    pub(super) fn glyph_locale(&self) -> String {
+        TypedText::Chinese(self.settings.config().general.traditional())
+            .glyph_locale()
+            .to_owned()
     }
 }

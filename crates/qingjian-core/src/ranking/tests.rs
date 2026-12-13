@@ -205,7 +205,7 @@ fn a_few_words_then_single_chars_and_secondary_prefix_words_last() {
         candidate("日", 2, false),
         candidate("驲", 2, false),
     ];
-    arrange(&mut items, 5, 5, 2, true, |_| false);
+    arrange(&mut items, 5, 5, 2, true, |_| false, |_| false);
     let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
     assert_eq!(
         texts,
@@ -231,7 +231,7 @@ fn a_single_syllable_keeps_the_ranked_order() {
         candidate("尼", 2, true),
         candidate("妮", 2, false),
     ];
-    arrange(&mut items, 2, 2, 2, true, |_| false);
+    arrange(&mut items, 2, 2, 2, true, |_| false, |_| false);
     let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
     assert_eq!(texts, ["你", "尼", "妮"]);
 }
@@ -247,10 +247,44 @@ fn a_single_syllable_puts_fuzzy_chars_after_the_first_typed_chars() {
     items.extend(typed.iter().map(|text| candidate(text, 2, false)));
     items.push(candidate("孖", 2, false));
     // 这个输入串下选过的 知 不等
-    arrange(&mut items, 2, 2, 2, true, |item| item.hit.text == "知");
+    arrange(
+        &mut items,
+        2,
+        2,
+        2,
+        true,
+        |item| item.hit.text == "知",
+        |_| false,
+    );
     let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
     let mut expected = vec!["知"];
     expected.extend(typed);
     expected.extend(["只", "之", "孖"]);
     assert_eq!(texts, expected);
+}
+
+#[test]
+fn chosen_first_syllable_chars_stay_after_prefix_words_in_multi_syllable_input() {
+    // 多音节输入（如 `na jiu zhi neng ...`）：即使首音节单字「那」「拿」曾在 `na` 下被选过，
+    // 也应留在单字段（且仍排在未选单字前面），不能插到前缀长词「那就只能」之前
+    let mut items = vec![
+        candidate("那就只能", 11, false),
+        candidate("那就", 5, false),
+        candidate("那", 2, false),
+        candidate("拿", 2, false),
+        candidate("哪", 2, false),
+        candidate("纳", 2, false),
+        candidate("娜", 2, false),
+    ];
+    arrange(
+        &mut items,
+        18,
+        18,
+        2,
+        true,
+        |item| matches!(item.hit.text, "那就" | "那" | "拿"),
+        |_| false,
+    );
+    let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
+    assert_eq!(texts, ["那就", "那就只能", "那", "拿", "哪", "纳", "娜"]);
 }

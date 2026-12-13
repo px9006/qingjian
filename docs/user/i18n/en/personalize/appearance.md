@@ -14,7 +14,7 @@ Linux uses Fcitx's own candidate panel, whose look is set in Fcitx; for Android 
 | 青简绿 (Qingjian green, default) | Light green background, text colour unchanged |
 | 系统蓝 (System blue) | System blue background, white text |
 | 微信绿 (WeChat green) | WeChat green background, white text; AI candidates in blue |
-| 玻璃 (Glass) | Blue capsule, white text; the horizontal layout is a single capsule. On macOS the window is clear glass that shows what's behind it, and the text turns darker or lighter with the background; on Windows it has a near-white opaque background |
+| 玻璃 (Glass) | Blue capsule, white text; the horizontal layout is a single capsule. On macOS the window is clear glass that shows what's behind it, and the text turns darker or lighter with the background; on Windows 11 the window is translucent frosted glass, the text follows the system's light or dark mode, and the corners are a little less round than on macOS; on Windows 10, or with the system's Transparency effects turned off, it has a near-white opaque background |
 | 樱花 (Sakura) | Pink-purple glass background, pink highlight block, serif candidates, part of speech and gloss on two lines; a character lying on the top left, with a cherry-blossom charm and ribbons |
 | 大肥鱼 (Big fat fish) | Blue-edged glass background with ripples, light-blue highlight block, gloss on its own line below the word; a whale maid lying on the top edge of the window, clinging to the right side in vertical layout |
 | 初音未来 (Hatsune Miku) | Cyan chamfered border and equalizer bars, cyan highlight block, gloss on its own line below the word; Hatsune Miku lying on the top edge of the window, clinging to the right side in vertical layout |
@@ -28,6 +28,7 @@ To make a theme of your own, see [Custom themes](../advanced/custom-themes.md); 
 ## Layout
 
 - **Vertical or horizontal**: vertical shows one candidate per row; horizontal puts the candidates in one row, with only the highlighted candidate's gloss on a separate line below and the page number at the end of the row.
+- **List upward above the cursor**: when the input box is near the bottom of the screen and the candidate window goes above the cursor, candidates run bottom to top so 1 sits next to the text, and `↑` / `↓` follow the visual direction. Unticked by default (1 is always at the top); available on macOS and Windows (requires the Qingjian renderer on Windows).
 - **Candidates per page**: choose 1 to 9 under 设置 → 候选 (Settings → Candidates).
 - **Pinyin position**: inline and in the window, inline only, or in the window only. "Inline" shows the pinyin you're typing in the app's input box; terminals and some apps don't display inline pinyin well, so choose "in the window only" for them.
 
@@ -50,12 +51,18 @@ Once expanded, `↑` `↓` `←` `→` move as in the grid described above, whet
 On macOS and Windows you can turn on 拼音行显示声调 (Show tones on the pinyin line) under 设置 → 候选 (Settings → Candidates): the pinyin at the top of the candidate window is marked with the tones of the highlighted candidate's reading (`ganga` with 尴尬 highlighted shows `gān'gà`), and abbreviated pinyin is replaced with the full reading.
 For candidates whose reading doesn't match the input (fuzzy pinyin, corrections, AI suggestions), the pinyin you typed is shown; characters whose reading is uncertain aren't marked. The pinyin in the app's input box doesn't change.
 
+## Candidate difference highlight
+
+For longer candidates (four or more characters), Qingjian colours the characters in secondary choices that differ from the top candidate using the theme's diff colour so you can spot the difference at a glance.
+If you prefer candidates in a single colour, turn off 候选差异字高亮 (Highlight differing characters) under 设置 → 外观 (Settings → Appearance) on macOS, Windows (`[general] candidate_diff_highlight = false`) and Android. It applies with the Qingjian renderer; Linux uses Fcitx's own candidate panel and does not draw diff highlights.
+
 ## Text
 
 - **渲染引擎 (Rendering engine)**: 青简渲染器 (Qingjian renderer, default) or system drawing. Themes, fonts, key hints and so on only apply with the Qingjian renderer.
-- **Font**: the system font by default.
+- **Font**: Follow theme by default (falling back to the system font when a theme does not specify one), and remembered **per theme**. Picking a custom font applies only to the current theme (overriding the theme's own body font such as 樱花's Songti or a theme's bundled pixel font, while decorative fonts such as 樱花's Georgia italic tagline stay as they are); switching to another theme or importing a new one keeps each theme's own font setting.
 - **Rare characters on Windows**: when the system's extended SimSun fonts are installed, the candidate window uses them automatically for rare characters. There is no need to change your theme or font. Characters not covered by the installed fonts may still appear as missing glyphs.
-- **Candidate size, gloss size**: the theme's sizes by default; 恢复主题字号 (Restore theme sizes) goes back to them, and they then follow the new theme when you switch themes.
+- **Candidate size, gloss size**: the theme's sizes by default; 恢复主题字号与粗细 (Restore theme sizes and weight) goes back to them, and they then follow the new theme when you switch themes.
+- **Candidate text weight**: how bold candidates are, 100 thinnest, 400 regular, 500 medium, 700 bold, one step at a time; follows the theme by default and is restored together with the sizes. Only the candidate text changes; numbers, pinyin and glosses stay as they are. Windows only for now.
 
 ## Motion
 

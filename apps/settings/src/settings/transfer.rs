@@ -34,9 +34,10 @@ impl Settings {
         };
         let name = tr_args(
             "transfer.file_name",
-            &[("date", &jiff::Zoned::now().date())],
+            &[("date", &jiff::ZonedDateTime::now().date())],
         );
-        let Some(target) = rfd::FileDialog::new()
+        let Some(target) = self
+            .file_dialog()
             .set_title(tr("transfer.export_title"))
             .set_file_name(&name)
             .add_filter(tr("transfer.file_filter"), &["toml"])
@@ -52,7 +53,8 @@ impl Settings {
     }
 
     pub(super) fn import_config(&mut self) {
-        let Some(source) = rfd::FileDialog::new()
+        let Some(source) = self
+            .file_dialog()
             .set_title(tr("transfer.import_title"))
             .add_filter(tr("transfer.file_filter"), &["toml"])
             .add_filter(tr("import.all_files"), &["*"])

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::i18n::{tr, tr_args};
-use crate::system::paths;
+use crate::system::{paths, system_info};
 
 pub const WEBSITE_URL: &str = "https://qingjian.app";
 
@@ -20,6 +20,8 @@ pub enum Action {
     ExportLogs,
     /// 第一次点只是让按钮变成「再点一次清空」，见 [`crate::settings::Settings::armed`]。
     ClearInputLog,
+    /// 清空剪贴板历史，同样点两下。
+    ClearClipboard,
     OpenWebsite,
     OpenRepository,
     /// 官网的下载页。
@@ -32,6 +34,7 @@ impl Action {
         match self {
             Self::OpenLogDir | Self::ExportLogs => "logs",
             Self::ClearInputLog => "input-log",
+            Self::ClearClipboard => "clipboard-clear",
             Self::OpenConfig | Self::OpenDataDir => "config",
             Self::OpenWebsite | Self::OpenRepository => "links",
             Self::OpenDownload => "update",
@@ -50,6 +53,9 @@ impl Action {
             }),
             Self::ClearInputLog => {
                 clear_input_log().map(|()| tr("action.input_log_cleared").to_owned())
+            }
+            Self::ClearClipboard => {
+                clear_clipboard().map(|()| tr("action.clipboard_cleared").to_owned())
             }
             Self::OpenWebsite => open(WEBSITE_URL).map(|()| String::new()),
             Self::OpenRepository => open(REPOSITORY_URL).map(|()| String::new()),
@@ -125,7 +131,7 @@ fn spawn(program: &str, args: &[&str]) -> Result<(), String> {
         })
 }
 
-/// 日志目录里的文件加配置文件打成桌面上的 `qingjian-logs-<日期>.zip`（不带目录层级）。
+/// 日志目录里的文件加配置文件与系统信息（[`system_info::report`]）打成桌面上的 `qingjian-logs-<日期>.zip`（不带目录层级）。
 /// 配置文件里可能写着云服务密钥，打包的是抹掉密钥的副本。
 fn export_logs(config: &Path) -> Result<PathBuf, String> {
     let dir = paths::log_dir().ok_or(tr("action.no_log_dir"))?;
@@ -134,16 +140,39 @@ fn export_logs(config: &Path) -> Result<PathBuf, String> {
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.is_file())
         .collect();
+    if files.is_empty() {
+        return Err(tr("action.no_logs").to_owned());
+    }
+    // 共享临时目录里的固定名会被别人抢先建成目录或符号链接，把我们写的东西导到他那儿去；
+    // 每次换一个唯一名字，用完就删。
+    let staging = std::env::temp_dir().join(format!(
+        "qingjian-export-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| tr_args("action.cant_copy_config", &[("error", &error)]))?;
+    // 无论打包成功还是中途出错，离开本函数时统一清掉临时目录。
+    struct StagingGuard(PathBuf);
+    impl Drop for StagingGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = StagingGuard(staging.clone());
     if let Ok(text) = std::fs::read_to_string(config) {
-        let dir = std::env::temp_dir().join("qingjian-export");
-        let copy = dir.join("config.toml");
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&copy, redact_secrets(&text)))
+        let copy = staging.join("config.toml");
+        std::fs::write(&copy, redact_secrets(&text))
             .map_err(|error| tr_args("action.cant_copy_config", &[("error", &error)]))?;
         files.push(copy);
     }
-    if files.is_empty() {
-        return Err(tr("action.no_logs").to_owned());
+    // 系统版本这些取不到就少一份，不挡打包
+    let system = staging.join("system.txt");
+    if std::fs::write(&system, system_info::report()).is_ok() {
+        files.push(system);
     }
     let desktop = desktop().ok_or(tr("action.no_desktop"))?;
     let zip = desktop.join(format!("qingjian-logs-{}.zip", today()));
@@ -194,7 +223,36 @@ fn desktop() -> Option<PathBuf> {
 }
 
 fn today() -> String {
-    jiff::Zoned::now().strftime("%Y-%m-%d").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string()
+}
+
+/// 剪贴板程序：Windows 与设置程序同目录；macOS 是输入法包里另一个 .app，与设置程序的 .app 同在 `Contents/Applications/`。
+#[cfg(not(target_os = "macos"))]
+fn clipboard_program(settings: &std::path::Path) -> std::path::PathBuf {
+    settings.with_file_name("qingjian-clipboard.exe")
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_program(settings: &std::path::Path) -> std::path::PathBuf {
+    // …/Contents/Applications/QingjianSettings.app/Contents/MacOS/qingjian-settings
+    let applications = settings.ancestors().nth(4).unwrap_or(settings);
+    applications.join("QingjianClipboard.app/Contents/MacOS/qingjian-clipboard")
+}
+
+/// 历史归剪贴板程序管，让它来清；它开着也没关系，SQLite 自己协调。
+fn clear_clipboard() -> Result<(), String> {
+    let settings = std::env::current_exe()
+        .map_err(|error| tr_args("action.clear_failed", &[("error", &error)]))?;
+    let program = clipboard_program(&settings);
+    let status = Command::new(program)
+        .arg("--clear")
+        .status()
+        .map_err(|error| tr_args("action.clear_failed", &[("error", &error)]))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(tr_args("action.clear_failed", &[("error", &status)]))
+    }
 }
 
 /// 输入法开着输入日志时一直以追加方式写它，截断后接着从头写，不用通知输入法。

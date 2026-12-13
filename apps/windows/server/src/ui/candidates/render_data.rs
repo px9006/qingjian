@@ -14,6 +14,9 @@ pub(crate) struct RenderData {
     /// 配色与字体（随 DPI / 深浅重建）。
     pub(super) theme: Rc<Theme>,
 
+    /// `vcol` 的色块（sRGB 0–255），画在候选窗右上角；别的查询为 `None`。
+    pub(super) swatch: Option<[u8; 4]>,
+
     /// 顶部拼音行的各段。
     pub(super) preedit: Vec<(String, PreeditKind)>,
 
@@ -56,14 +59,21 @@ pub(crate) struct RenderData {
     /// 译词旁是否显示词性标注（随帧下发的 `[general] translation_pos`）。
     pub(super) show_pos: bool,
 
+    /// 英文候选的 `reading` 是音标、用淡色画（随帧下发的 `[general] show_english_pronunciation`）。
+    pub(super) english_reading_ipa: bool,
+
     /// 输入状态，给主题显示中 / 英、简 / 繁等。
     pub(super) mode: Mode,
+
+    /// 开启译文显示时横排固定预留译文行高度，避免有无译文切换时窗口高度来回跳动。
+    pub(super) keep_annotation_line: bool,
 }
 
 impl RenderData {
     pub(super) fn empty(theme: Rc<Theme>) -> Self {
         Self {
             theme,
+            swatch: None,
             preedit: Vec::new(),
             cursor: 0,
             rows: Vec::new(),
@@ -78,7 +88,9 @@ impl RenderData {
             appearance: Appearance::default(),
             show_code: false,
             show_pos: true,
+            english_reading_ipa: false,
             mode: Mode::default(),
+            keep_annotation_line: false,
         }
     }
 
@@ -88,6 +100,8 @@ impl RenderData {
         self.appearance = frame.appearance;
         self.show_code = frame.aux_code_show;
         self.show_pos = frame.translation_pos;
+        self.english_reading_ipa = frame.english_reading_ipa;
+        self.swatch = frame.swatch;
         self.preedit = window_preedit(frame);
         self.cursor = frame
             .window_preedit
@@ -109,7 +123,9 @@ impl RenderData {
                     candidate,
                     self.show_code,
                     self.show_pos,
+                    self.english_reading_ipa,
                 );
+                row.diff = frame.differs.get(i).cloned().unwrap_or_default();
                 if grid {
                     let labelled =
                         Some(i / frame.columns) == highlight_row && !candidate.text.is_empty();
@@ -159,6 +175,8 @@ impl RenderData {
             sentence: self.sentence.clone(),
             status: self.notice.clone(),
             mode: self.mode.clone(),
+            reversed: false,
+            keep_annotation_line: self.keep_annotation_line,
         }
     }
 }

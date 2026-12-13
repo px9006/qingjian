@@ -1,4 +1,4 @@
-use qingjian_dictionary::{Dictionary, WordList};
+use qingjian_dictionary::{CodeTable, Dictionary, WordList};
 
 use super::Forgotten;
 use crate::candidate::Candidate;
@@ -12,6 +12,11 @@ pub trait Learner: Send {
     /// 该词被用户选择过的次数，没记录返回 0。
     fn weight(&self, text: &str) -> u32;
 
+    /// 是否存在任意词频学习记录：为假时热路径可跳过大批量 `weight` 查询。
+    fn has_weights(&self) -> bool {
+        true
+    }
+
     /// 用户在输入串 `input`（候选覆盖的那段拼音，不含分隔符）下选了 `text`，候选的读音键是 `reading`
     /// （音节无分隔符连起来；形码 / 英文候选没有读音是空串）。字面键照记：
     /// 词级排序里同一输入串下选过的词排最前（`mgs` 选过 美国式，下次 `mgs` 它就是首选）。
@@ -24,6 +29,11 @@ pub trait Learner: Send {
     /// `text` 在输入串 `input` 下被选过的次数（泛化在记录侧完成，查询只看字面键）；没记录返回 0。
     fn choice_weight(&self, _input: &str, _text: &str) -> u32 {
         0
+    }
+
+    /// 输入串 `input` 下是否存在任何选择记录：为假时热路径可跳过逐条 `choice_weight` 查询。
+    fn has_choices_for(&self, _input: &str) -> bool {
+        true
     }
 
     /// 用户对输入串 `input` 按了回车原样上屏，而当时拼写纠错正生效：这个串就是要原样打的，以后不纠。
@@ -43,8 +53,21 @@ pub trait Learner: Send {
     /// 撤销 `times` 份 [`Self::record_transition`]。
     fn unrecord_transition(&mut self, _context: Context<'_>, _word: &str, _times: u32) {}
 
+    /// 忘掉 `previous` 后面接 `word` 这一对转移（[`UserNgram::forget_pair`]）。返回是否真删了东西。
+    fn forget_pair(&mut self, _previous: &str, _word: &str) -> bool {
+        false
+    }
+
     /// 记一个词库里没有的词（来自云联想或以后的自动造词），带全拼音节；下次直接从本地出。
     fn learn_word(&mut self, _text: &str, _syllables: &[String]) {}
+
+    /// 形码组词按方案键保存，编码不冒充拼音音节。
+    fn learn_code_word(&mut self, _scheme: &str, _text: &str, _code: &str) {}
+
+    /// 指定方案的用户编码词，与该方案静态码表共同查询。
+    fn user_code_words(&self, _scheme: &str) -> Option<&CodeTable> {
+        None
+    }
 
     /// 用户词组成的小词库，与主词库一起查；没有就返回 `None`。
     fn user_words(&self) -> Option<&Dictionary> {
@@ -127,5 +150,13 @@ impl Learner for NoLearner {
 
     fn weight(&self, _text: &str) -> u32 {
         0
+    }
+
+    fn has_weights(&self) -> bool {
+        false
+    }
+
+    fn has_choices_for(&self, _input: &str) -> bool {
+        false
     }
 }

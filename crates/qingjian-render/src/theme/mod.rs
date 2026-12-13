@@ -13,6 +13,7 @@ mod font;
 mod jsonc;
 mod keyboard;
 mod library;
+mod surface_files;
 mod text_sizes;
 mod validate;
 
@@ -20,7 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use bamboo_slip::tiny_skia::Pixmap;
-use bamboo_slip::{Color, FamilyTable, FontSpec, SvgImage};
+use bamboo_slip::{Color, FamilyTable, FontSpec, FontWeight, SvgImage};
+
+/// 面板的圆角（点）。给壳与用例读，主题没写时是 `PanelSpec` 的缺省。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelCorners {
+    pub radius: f32,
+    pub cell_radius: f32,
+}
 
 pub use error::ThemeError;
 use font::FontFamilies;
@@ -31,11 +39,13 @@ pub use text_sizes::TextSizes;
 use assets::Assets;
 use file::{ColorRef, FontRef, LockedAppearance, SCHEMA, ThemeFile};
 
+mod menu;
+
 /// 内置主题编进程序的图片：主题里写的路径与文件内容。
 type EmbeddedFiles = &'static [(&'static str, &'static [u8])];
 
 /// 内置主题：id、源文件与图片，按设置界面列出的顺序；第一个是缺省主题。
-const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
+const BUILTINS: [(&str, &str, EmbeddedFiles); 10] = [
     (
         "qingjian",
         include_str!("../../themes/qingjian/theme.json"),
@@ -51,7 +61,13 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
         include_str!("../../themes/wechat/theme.json"),
         &[],
     ),
+    (
+        "sujian",
+        include_str!("../../themes/sujian/theme.json"),
+        &[],
+    ),
     ("glass", include_str!("../../themes/glass/theme.json"), &[]),
+    ("slate", include_str!("../../themes/slate/theme.json"), &[]),
     (
         "sakura",
         include_str!("../../themes/sakura/theme.json"),
@@ -93,8 +109,8 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
                 include_bytes!("../../themes/sakura/images/petal.svg"),
             ),
             (
-                "images/moon.svg",
-                include_bytes!("../../themes/sakura/images/moon.svg"),
+                "images/settings.svg",
+                include_bytes!("../../themes/sakura/images/settings.svg"),
             ),
             (
                 "images/chevron-left.svg",
@@ -127,28 +143,12 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
                 include_bytes!("../../themes/dafeiyu/images/bubble.svg"),
             ),
             (
-                "images/chevron-down.svg",
-                include_bytes!("../../themes/dafeiyu/images/chevron-down.svg"),
-            ),
-            (
                 "images/chevron-left.svg",
                 include_bytes!("../../themes/dafeiyu/images/chevron-left.svg"),
             ),
             (
                 "images/chevron-right.svg",
                 include_bytes!("../../themes/dafeiyu/images/chevron-right.svg"),
-            ),
-            (
-                "images/heart.svg",
-                include_bytes!("../../themes/dafeiyu/images/heart.svg"),
-            ),
-            (
-                "images/keyboard.svg",
-                include_bytes!("../../themes/dafeiyu/images/keyboard.svg"),
-            ),
-            (
-                "images/moon.svg",
-                include_bytes!("../../themes/dafeiyu/images/moon.svg"),
             ),
             (
                 "images/settings.svg",
@@ -199,14 +199,6 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
             (
                 "images/equalizer.svg",
                 include_bytes!("../../themes/miku/images/equalizer.svg"),
-            ),
-            (
-                "images/keyboard.svg",
-                include_bytes!("../../themes/miku/images/keyboard.svg"),
-            ),
-            (
-                "images/moon.svg",
-                include_bytes!("../../themes/miku/images/moon.svg"),
             ),
             (
                 "images/music-note.svg",
@@ -263,10 +255,6 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 8] = [
                 include_bytes!("../../themes/bocchi/images/chevron-right.svg"),
             ),
             (
-                "images/keyboard.svg",
-                include_bytes!("../../themes/bocchi/images/keyboard.svg"),
-            ),
-            (
                 "images/note-gold.svg",
                 include_bytes!("../../themes/bocchi/images/note-gold.svg"),
             ),
@@ -321,6 +309,12 @@ pub struct Theme {
     /// 设置里的字号，盖过主题的。
     sizes: TextSizes,
 
+    /// 设置里的候选字字重，盖过主题 `candidate` 样式的；节点上自己写了字重的（键位提示的键帽字）不动。
+    candidate_weight: Option<FontWeight>,
+
+    /// 设置里选了字体：主题写死的正文字族让给它（见 [`Theme::with_user_font`]）。
+    user_font: bool,
+
     /// 设置里关了过渡动画时为 `false`：过渡直接跳到终点，循环动画停在第一帧。
     animations: bool,
 }
@@ -352,22 +346,46 @@ impl Theme {
     /// 从 `theme.json` 的内容读主题。可以 `extends` 内置主题；引用不到的名字只记警告。
     /// 没写 `extends` 时以青简绿为底（青简绿自己除外）。
     pub fn from_json(json: &str, dark: bool) -> Result<Self, ThemeError> {
-        let value = extends::resolve(json, &builtin_source, ROOT_THEME)?;
-        let file: ThemeFile = serde_json::from_value(value)?;
+        let value = jsonc::parse(json).map_err(|source| ThemeError::Syntax {
+            file: surface_files::THEME_FILE.to_owned(),
+            source,
+        })?;
+        Self::from_value(value, &[], dark)
+    }
+
+    /// 读主题目录：`dir/theme.json`、同目录的显示面文件（见 `surface_files.rs`），加它们用到的图片与字体（路径相对 `dir`）。
+    pub fn from_dir(dir: &Path, dark: bool) -> Result<Self, ThemeError> {
+        let source = surface_files::read_dir(dir)?;
+        let inherited = extends::base_id(&source.value).map_or(&[][..], |id| builtin_files(&id));
+        let mut theme = Self::from_value(source.value, &source.surfaces, dark)?;
+        theme.assets = Arc::new(OnceLock::from(Assets::load(&theme.file, dir, inherited)));
+        Ok(theme)
+    }
+
+    /// `surfaces` 是写了内容的显示面文件，结构报错时用来指出文件。
+    fn from_value(
+        value: serde_json::Value,
+        surfaces: &[&str],
+        dark: bool,
+    ) -> Result<Self, ThemeError> {
+        let value = extends::resolve(value, &builtin_source, ROOT_THEME)?;
+        let file: ThemeFile = surface_files::deserialize(value, surfaces)?;
         if file.schema > SCHEMA {
             tracing::warn!(
                 id = file.meta.id,
                 schema = file.schema,
                 supported = SCHEMA,
-                "主题格式比当前版本新，只按认得的部分画"
+                "theme schema is newer than supported; drawing only the parts it knows"
             );
         }
         for problem in validate::problems(&file) {
-            tracing::warn!(id = file.meta.id, "主题引用有误：{problem}");
+            tracing::warn!(id = file.meta.id, "theme reference problem: {problem}");
         }
         let theme = Self {
-            families: Arc::new(FontFamilies::new(&file.text)),
+            families: Arc::new(FontFamilies::new(&file.text, false)),
             sizes: TextSizes::default(),
+            candidate_weight: None,
+            user_font: false,
             animations: true,
             file: Arc::new(file),
             dark,
@@ -377,13 +395,9 @@ impl Theme {
         Ok(theme.with_dark(dark))
     }
 
-    /// 读主题目录：`dir/theme.json` 加它用到的图片与字体（路径相对 `dir`）。
-    pub fn from_dir(dir: &Path, dark: bool) -> Result<Self, ThemeError> {
-        let json = std::fs::read_to_string(dir.join("theme.json"))?;
-        let mut theme = Self::from_json(&json, dark)?;
-        let inherited = extends::base_id(&json).map_or(&[][..], |id| builtin_files(&id));
-        theme.assets = Arc::new(OnceLock::from(Assets::load(&theme.file, dir, inherited)));
-        Ok(theme)
+    /// 现在用的是不是深色外观（锁定外观时是锁定的那种）。
+    pub(crate) fn is_dark(&self) -> bool {
+        self.dark
     }
 
     /// 同一主题换外观；主题锁定了外观（`meta.appearance`）时不换。
@@ -395,6 +409,8 @@ impl Theme {
             embedded: self.embedded,
             families: Arc::clone(&self.families),
             sizes: self.sizes,
+            candidate_weight: self.candidate_weight,
+            user_font: self.user_font,
             animations: self.animations,
         }
     }
@@ -405,6 +421,32 @@ impl Theme {
             sizes,
             ..self.clone()
         }
+    }
+
+    /// 同一主题换上设置里的候选字字重（100–900）；`None` 用主题的。
+    pub fn with_candidate_weight(&self, weight: Option<u16>) -> Self {
+        Self {
+            candidate_weight: weight.map(FontWeight),
+            ..self.clone()
+        }
+    }
+
+    /// 设置里选了字体时传 `true`（壳已把那个字体登记成 `system`）：主题的缺省字族与候选、注释、序号、拼音的字族都换成它，
+    /// 否则写死了字族的主题（樱花的宋体、大肥鱼的苹方 / 微软雅黑）里选字体没有效果（#957）。
+    pub fn with_user_font(&self, user_font: bool) -> Self {
+        if user_font == self.user_font {
+            return self.clone();
+        }
+        Self {
+            families: Arc::new(FontFamilies::new(&self.file.text, user_font)),
+            user_font,
+            ..self.clone()
+        }
+    }
+
+    /// 主题自己写的字重（不算设置里的）：设置界面拿它当字重框的初始值。
+    pub fn theme_weight(&self, name: &str) -> Option<u16> {
+        self.families.style(name).map(|spec| spec.weight.0)
     }
 
     /// 同一主题换上设置里的动画开关。
@@ -427,6 +469,23 @@ impl Theme {
     /// 主题自己写的字号（不算设置里的）：设置界面拿它当字号框的初始值。
     pub fn theme_size(&self, name: &str) -> Option<f32> {
         self.families.style(name).map(|spec| spec.size)
+    }
+
+    /// 手机键盘每个键的圆角（主题 `keyboard.touch_key_radius`，点）；主题没写是 `None`，手机壳用自己的缺省。
+    /// 候选面板的圆角半径（点）。墨岩是 0（方角），青简是 10。
+    ///
+    /// 壳的小装饰（`vcol` 的色块）跟着它走：主题方角，装饰也是方角。
+    pub fn panel_radius(&self) -> f32 {
+        self.file.panel.radius
+    }
+
+    pub fn touch_key_radius(&self) -> Option<f32> {
+        self.file.keyboard.touch_key_radius
+    }
+
+    /// 手机键盘整块的圆角（主题 `keyboard.touch_radius`，点）；主题没写是 `None`。
+    pub fn touch_radius(&self) -> Option<f32> {
+        self.file.keyboard.touch_radius
     }
 
     /// 主题 id。
@@ -489,6 +548,21 @@ impl Theme {
             .map(|appearance| appearance == LockedAppearance::Dark)
     }
 
+    /// 候选窗口根的圆角（点）。主题把窗口半径写成 0 就是方角主题（墨岩那种）：
+    /// 壳据此决定要不要垫系统材质——Windows 11 的亚克力由 DWM 自己按圆角裁，
+    /// 方角主题垫上去反而会被裁回圆角。
+    pub fn window_radius(&self) -> f32 {
+        crate::theme::file::node::NodeKind::radius_of(&self.file().windows.vertical.kind)
+    }
+
+    /// 符号 / 翻译 / 搜索 / 表情面板的圆角。方角主题（墨岩）这里是 0。
+    pub fn panel_corners(&self) -> PanelCorners {
+        PanelCorners {
+            radius: self.file().panel.radius,
+            cell_radius: self.file().panel.cell_radius,
+        }
+    }
+
     pub(crate) fn file(&self) -> &ThemeFile {
         &self.file
     }
@@ -517,8 +591,17 @@ impl Theme {
 
     /// 命名文字样式（点）。
     pub(crate) fn font(&self, name: &str) -> FontSpec {
-        let spec = self.families.style(name).unwrap_or(FALLBACK_FONT);
+        let spec = self.style(name).unwrap_or(FALLBACK_FONT);
         text_sizes::scaled(spec, self.sizes.ratio(name, |base| self.theme_size(base)))
+    }
+
+    /// 主题里的命名样式，候选字换上设置里的字重。
+    fn style(&self, name: &str) -> Option<FontSpec> {
+        let spec = self.families.style(name)?;
+        Some(match self.candidate_weight {
+            Some(weight) if name == "candidate" => FontSpec { weight, ..spec },
+            _ => spec,
+        })
     }
 
     /// 字族表，画笔按 [`bamboo_slip::FamilyId`] 查回退链；两份 `Theme` 共用同一张表时指针相同。
@@ -533,7 +616,7 @@ impl Theme {
             return font.apply(FALLBACK_FONT);
         };
         let ratio = self.sizes.ratio(name, |base| self.theme_size(base));
-        let base = self.families.style(name).unwrap_or(FALLBACK_FONT);
+        let base = self.style(name).unwrap_or(FALLBACK_FONT);
         text_sizes::scaled(font.apply(base), ratio)
     }
 
@@ -699,5 +782,32 @@ mod tests {
         assert_eq!(sized.font_ref(&inline).line_height, 23.0 * ratio);
         // 不是正数当没填
         assert_eq!(TextSizes::new(-1.0, f32::NAN), TextSizes::default());
+    }
+
+    #[test]
+    fn candidate_weight_overrides_the_candidate_style_only() {
+        let theme = Theme::light();
+        let bold = theme.with_candidate_weight(Some(700));
+        assert_eq!(bold.font("candidate").weight, FontWeight(700));
+        assert_eq!(bold.font("annotation"), theme.font("annotation"));
+        assert_eq!(
+            bold.with_dark(true).font("candidate").weight,
+            FontWeight(700)
+        );
+        assert_eq!(
+            bold.theme_weight("candidate"),
+            theme.theme_weight("candidate")
+        );
+        // 节点上自己写了字重的不动，只写字号的跟着设置
+        let semibold: FontRef =
+            serde_json::from_str(r#"{ "base": "candidate", "weight": "semibold" }"#).unwrap();
+        assert_eq!(bold.font_ref(&semibold).weight, FontWeight(600));
+        let sized: FontRef =
+            serde_json::from_str(r#"{ "base": "candidate", "size": 19 }"#).unwrap();
+        assert_eq!(bold.font_ref(&sized).weight, FontWeight(700));
+        assert_eq!(
+            theme.with_candidate_weight(None).font("candidate"),
+            theme.font("candidate")
+        );
     }
 }

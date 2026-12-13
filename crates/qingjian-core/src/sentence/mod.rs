@@ -18,6 +18,7 @@ mod conversion;
 mod diagnosis;
 mod interpolation;
 mod language_model;
+mod lattice_edge;
 mod personal;
 mod phrase_model;
 mod pieces;
@@ -34,17 +35,23 @@ pub use conversion::Conversion;
 pub use diagnosis::{Loss, Parts, diagnose};
 pub use interpolation::Interpolation;
 pub use language_model::{LanguageModel, NoLanguageModel};
+pub use lattice_edge::LatticeEdge;
 pub use personal::Personal;
 pub use phrase_model::PhraseModel;
 pub use pieces::text_pieces;
-pub use scorer::SentenceScorer;
+pub use scorer::{GenerationMode, SentenceScorer};
 pub use search_input::SearchInput;
 pub use sentence_word::SentenceWord;
 pub use span::{MAX_SPAN_CACHE_ENTRIES, SpanCache, SpanWord, kept_hits};
 pub(crate) use text_segment::is_han;
-pub use text_segment::{MAX_TEXT_WORD_CHARS, segment_text};
+pub use text_segment::{
+    MAX_TEXT_WORD_CHARS, score_text_trigram, score_text_trigram_personal, segment_text,
+};
 pub use user_ngram::UserNgram;
-pub use viterbi::{convert, convert_paths, convert_whole};
+pub use viterbi::{
+    LatticePath, convert, convert_lattice, convert_lattice_paths, convert_lattice_paths_detailed,
+    convert_paths, convert_whole,
+};
 
 /// 句首标记：个人 n-gram 里句首词的前词。与 `qingjian-lm` 语料统计用的是同一个记号。
 pub const SENTENCE_START: &str = "<s>";
@@ -129,11 +136,33 @@ pub fn reading_cost(hit: &qingjian_dictionary::Match<'_>) -> f64 {
     -hit.reading_share().ln()
 }
 
+/// 主词库里的中英混杂词（`C盘`、`B站`、`T恤` 等）不在纯汉字语言模型词表里，兜底时不额外扣 [`FALLBACK_PENALTY`]。
+fn is_mixed_ascii_han(text: &str) -> bool {
+    let mut has_ascii = false;
+    let mut has_non_ascii = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            has_ascii = true;
+        } else if !ch.is_ascii() {
+            has_non_ascii = true;
+        }
+        if has_ascii && has_non_ascii {
+            return true;
+        }
+    }
+    false
+}
+
 /// 模型不认识的词的兜底 log 概率：词库词频占总词频的比例再扣 [`FALLBACK_PENALTY`]，补充词库的再扣 [`SECONDARY_PENALTY`]。
+/// 主词库里的中英混杂词（`C盘`、`B站`、`T恤` 等）语言模型本就不收录，不扣 [`FALLBACK_PENALTY`]。
 /// `log_total` 是总词频的对数。
-pub fn fallback_log_prob(frequency: u32, secondary: bool, log_total: f64) -> f64 {
+pub fn fallback_log_prob(text: &str, frequency: u32, secondary: bool, log_total: f64) -> f64 {
+    let base = (f64::from(frequency) + 1.0).ln() - log_total;
+    if !secondary && is_mixed_ascii_han(text) {
+        return base;
+    }
     let extra = if secondary { SECONDARY_PENALTY } else { 0.0 };
-    (f64::from(frequency) + 1.0).ln() - log_total + FALLBACK_PENALTY + extra
+    base + FALLBACK_PENALTY + extra
 }
 
 /// `log P(word | context)`：先问静态模型（只看前一个词，不认识就用 `fallback`），再与个人 n-gram（看前两个词）插值。
@@ -149,4 +178,19 @@ pub fn transition_log_prob(
         .log_prob_trigram(context.earlier, context.previous, word)
         .unwrap_or(fallback);
     personal.blend(context, word, base)
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_ascii_han_primary_words_skip_fallback_penalty() {
+        let log_total = 10.0;
+        let plain = fallback_log_prob("裁判", 8000, false, log_total);
+        let mixed_primary = fallback_log_prob("C盘", 8000, false, log_total);
+        let mixed_secondary = fallback_log_prob("C盘", 8000, true, log_total);
+        assert!((mixed_primary - plain + FALLBACK_PENALTY).abs() < 1e-9);
+        assert!((mixed_secondary - plain - SECONDARY_PENALTY).abs() < 1e-9);
+    }
 }

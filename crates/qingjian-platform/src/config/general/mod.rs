@@ -4,12 +4,24 @@ use serde::{Deserialize, Serialize};
 use super::scheme::Scheme;
 use super::{
     Appearance, CandidateRenderer, EmojiCount, FontSize, KeyHintMode, LayoutMode,
-    LegacyTraditional, LogLevel, NumpadDigit, PreeditMode, ShiftLetter,
+    LegacyTraditional, LogLevel, NumpadDigit, PreeditMode, ShiftLetter, ThirdInputMethod,
 };
 use crate::code_schemes::{self, WUBI86};
 
-/// 每页最多几个候选：数字键只有 1–9。
-pub const MAX_PAGE_SIZE: usize = 9;
+/// 每页最多几个候选：数字键 1–9 之外，`0` 代表第 10 个。
+pub const MAX_PAGE_SIZE: usize = 10;
+
+/// 当前页第 `position` 格（从 0 数）的角标：与数字键一致，第 10 格写 `0`。
+pub fn slot_label(position: usize) -> String {
+    if position + 1 == MAX_PAGE_SIZE {
+        "0".to_owned()
+    } else {
+        (position + 1).to_string()
+    }
+}
+
+/// 全新安装的每页候选数。缺省仍是 9：要 10 个的自己去设置里调。
+pub const DEFAULT_PAGE_SIZE: usize = 9;
 
 /// 翻页键对的可选值，第一项是缺省：第一个键向前、第二个向后。
 /// 缺省不用 `,` `.`：组句中敲逗号句号应该把首选上屏再补一个全角标点（`nihao,zaima` 一气打完），
@@ -41,7 +53,10 @@ pub struct GeneralConfig {
     /// 候选窗口顶部的拼音行按高亮候选显示带调拼音（`gān'gà`），应用里的拼音不变。缺省关。
     pub show_tones: bool,
 
-    /// 每页候选数，1–9。
+    /// 长候选（4 字及以上）里与首选不一样的字用主题差异色标出。缺省开；关掉后整条候选同色。
+    pub candidate_diff_highlight: bool,
+
+    /// 每页候选数，1–[`MAX_PAGE_SIZE`]（缺省 9）。
     pub page_size: usize,
 
     /// 翻页键对，两个字符：前一个上一页、后一个下一页。
@@ -55,6 +70,16 @@ pub struct GeneralConfig {
     /// 候选窗口主题 id（主题目录名），读用 [`Self::theme_id`]。旧写法里这一项是外观，见上。
     pub theme: String,
 
+    /// 单打 `rq` / `sj` / `xq` / `jq` / `jr` 时，把整组写法排到词的前面。
+    /// 缺省关：只用简拼的人（`sj` 想打「手机」）会整页看不到词。
+    pub calendar_shortcuts_first: bool,
+
+    /// `u` 模式候选旁看不看那行笔顺 / 读音小字。缺省看：笔画打错位时那里给标准笔顺，
+    /// 用户照着就能看出自己哪一笔敲错了。
+    pub u_mode_stroke_hint: bool,
+    /// v 模式的参数位置上打 `cb` 时换成剪贴板内容，只有用户自己打了 `cb` 才读。缺省关：关着时 `cb` 只是普通参数。
+    pub v_mode_clipboard_cb: bool,
+
     /// 候选窗口竖排 / 横排。
     pub layout: LayoutMode,
 
@@ -64,6 +89,9 @@ pub struct GeneralConfig {
     /// 横排时翻页键（主翻页键、额外翻页键、PageUp / PageDown、Tab）也把单行展开成矩阵，与 `↓` 展开同一套。
     /// 缺省关：翻页键照旧整页翻（#805）。
     pub grid_page_keys: bool,
+
+    /// 竖排的候选窗口放在光标上方时（下方放不下）候选倒着排，1 在最下面、紧挨输入行。缺省关：1 总在最上面。
+    pub vertical_reverse_above: bool,
 
     /// 候选窗口由青简渲染器还是系统原生绘制。
     pub renderer: CandidateRenderer,
@@ -76,6 +104,10 @@ pub struct GeneralConfig {
 
     /// 译文字号（点），同上。
     pub annotation_font_size: FontSize,
+
+    /// 候选字字重（100–900，与 CSS 的 `font-weight` 一样），盖过主题 `candidate` 样式的；0 用主题的。
+    /// 不在范围里的当 0，其余取最近的整百。只对青简渲染器生效。
+    pub candidate_font_weight: u16,
 
     /// 候选窗口的过渡与循环动画。关掉与系统「减弱动态效果」一样：高亮直接跳过去，循环动画停在第一帧。
     pub animations: bool,
@@ -94,6 +126,10 @@ pub struct GeneralConfig {
     /// 敲的拼音照原样读得通时纠正只当备选，不排第一。关掉后只按敲的原样（与模糊音）读，学过的敲错也不再用。
     pub spelling_correction: bool,
 
+    /// 零声母简写：全拼下零声母音节可以用韵头的单韵母代表（`aquan` → 安全、`e'liao` → 饵料）。
+    /// 缺省关，关着时切分与不带这个功能完全一致 —— 简拼本来就有歧义，要不要多这一条让用户自己定。
+    pub zero_initial_abbreviation: bool,
+
     /// 中文模式下整段是英文词或英文词的开头时给英文候选与补全（`hello`、`compa` → company）。关掉中文模式只出中文，英文模式照旧。
     pub english_in_chinese: bool,
 
@@ -102,6 +138,10 @@ pub struct GeneralConfig {
 
     /// 有中文候选时英文最高排到第几位。缺省 1（不限制）；没有中文候选时英文照旧第一。
     pub english_min_position: usize,
+
+    /// 英文候选旁显示音标（`cargo /ˈkɑrɡoʊ/`）。缺省关，关掉时英文候选与以前完全一样。
+    /// 只影响英文候选：中文候选的译词、注音都不走这条路。查不到音标的词不出错、也不显示。
+    pub show_english_pronunciation: bool,
 
     /// 候选后面一次最多配几个 emoji（`kaixin` → 开心 😄），0 时候选里只有字词。
     pub emoji: EmojiCount,
@@ -126,11 +166,14 @@ pub struct GeneralConfig {
     /// 关掉后青简保持中文模式，切换键与语言栏按钮都不再切过去；要打英文请用系统快捷键切到别的输入法。
     pub english_mode: bool,
 
-    /// 默认英文：Windows 是首次使用时，按应用记忆时用于没有记录的应用；Linux 是每个新输入上下文。
+    /// 默认英文：macOS（勾了「单击 Shift」时）与 Windows 是首次使用时，按应用记忆时用于没有记录的应用；Linux 是每个新输入上下文。
     pub default_english: bool,
 
-    /// Windows：按应用 exe 名记住中英状态，仅保存在本次 Server 运行期间。
+    /// macOS（勾了「单击 Shift」时按 bundle identifier）与 Windows（按 exe 名）：按应用记住中英状态，仅保存在本次运行期间。
     pub remember_mode_per_app: bool,
+
+    /// 连按两次 Shift 时切换到的第三输入法；缺省关。当前先保存用户选择，运行时接入随第三输入法实现补上。
+    pub double_shift_input: ThirdInputMethod,
 
     /// 中文模式下不在组句时敲的标点转成全角（`，。？！` 等，数字后的 `.` 保持半角）。
     /// Windows 悬浮状态条上可点切换；macOS 在偏好设置中选择默认模式。
@@ -139,16 +182,39 @@ pub struct GeneralConfig {
     /// 英文模式下的同一件事，中英各记一份；缺省半角。只有 Windows 用（macOS 英文模式一律半角）。
     pub english_full_width_punctuation: bool,
 
+    /// 中文与日文模式下敲左括号、左引号、左书名号时连右半边一起补上，光标停在中间（#928）。
+    /// macOS 缺省关：补全要系统「辅助功能」权限，用户自己打开时才弹授权框、看得懂为什么；其他平台缺省开。
+    pub pair_punctuation: bool,
+
+    /// 英文模式下的同一件事（半角括号与双引号）；缺省关：代码编辑器、浏览器地址栏自己会补，两边一起补会多出一个。
+    pub english_pair_punctuation: bool,
+
+    /// 中文标点开着也保持半角的符号，几个字符连写（如 `` ` `` 让它出反引号而不是 `·`，#893）；缺省空。
+    /// 只认会转全角的标点，别的字符忽略。
+    pub half_width_symbols: String,
+
     /// 组句中敲会转全角的标点（`,` `.` `?` `!` 等，翻页键除外）先把高亮候选上屏、再补该标点
     ///（`nihao,` 一气打完「你好，」）。缺省关：标点进英文直输段整段原样上屏，与以前一致。
     pub punct_commits: bool,
 
-    /// 辅码触发键：拼音打完之后敲它进辅码态，缺省 `;`。校验 = 单字符、ASCII 可打印、
+    /// 辅码输入模式：`trigger`（引导键，缺省）或 `direct`（双拼下免引导键直接辅码，全拼自动回退引导键）。
+    /// 用字符串不用枚举：退回旧版本或写错时仅该项回缺省，不让整份配置解析失败。
+    pub aux_code_mode: String,
+
+    /// 辅码触发键：引导键模式下拼音打完之后敲它进辅码态，缺省 `;`。校验 = 单字符、ASCII 可打印、
     /// 非字母数字、非翻页键（见 [`qingjian_core::is_valid_aux_code_key`]）。
     pub aux_code_key: String,
 
+    /// 双拼直接辅码聚拢键：4 码后敲它将前 4 码锁定为「2 码双拼 + 2 码辅码」单字，缺省 `/`。
+    /// 校验规则同 [`Self::aux_code_key`]。
+    pub aux_code_gather_key: String,
+
     /// 候选上是否显示码（与译文拼成一条注记）。缺省关：竖排会挤、横排更难放下。
     pub aux_code_show: bool,
+
+    /// 辅码态下码段只调顺序、不筛候选：对不上码的词留到后面，一个都对不上时按音节拼出提示词
+    /// （`fuma;chefu` 是「辅」＝车＋甫）。缺省关，此时码段是过滤器，与辅码一直以来的行为一致。
+    pub aux_code_weighting: bool,
 
     /// 码段删空后是否留在辅码态：开（缺省）时 `;` 仍在、候选全部回来，空码段再按一次退格才退出；
     /// 关则删空即回纯拼音态。
@@ -227,6 +293,9 @@ pub struct GeneralConfig {
 
     /// 把系统的文本替换（macOS「键盘 → 文本替换」）并进自定义短语：输入码敲全后短语排在候选前面，同权重时排在用户自己的短语之后。只有 macOS 用。
     pub system_text_replacements: bool,
+
+    /// 是否在菜单栏显示「中 / 英」状态项（`NSStatusItem`）。缺省开；只有 macOS 用。
+    pub menubar_indicator: bool,
 }
 
 /// 界面语言跟随系统的配置写法。
@@ -241,25 +310,33 @@ impl Default for GeneralConfig {
             learning_language: "en".to_owned(),
             translation_pos: true,
             show_tones: false,
-            page_size: MAX_PAGE_SIZE,
+            candidate_diff_highlight: true,
+            page_size: DEFAULT_PAGE_SIZE,
             page_keys: PAGE_KEY_OPTIONS[0].to_owned(),
             appearance: Some(Appearance::default()),
             theme: DEFAULT_THEME.to_owned(),
+            calendar_shortcuts_first: false,
+            u_mode_stroke_hint: true,
+            v_mode_clipboard_cb: false,
             layout: LayoutMode::default(),
             horizontal_grid: false,
             grid_page_keys: false,
+            vertical_reverse_above: false,
             renderer: CandidateRenderer::default(),
             font: String::new(),
             candidate_font_size: FontSize::default(),
             annotation_font_size: FontSize::default(),
+            candidate_font_weight: 0,
             animations: true,
             preedit: PreeditMode::default(),
             english_candidates: true,
             chinese_first: false,
             spelling_correction: true,
+            zero_initial_abbreviation: false,
             english_in_chinese: true,
             english_max_in_chinese: qingjian_core::ENGLISH_CANDIDATES_MAX,
             english_min_position: 1,
+            show_english_pronunciation: false,
             emoji: EmojiCount::default(),
             kaomoji: EmojiCount::new(1),
             symbols: EmojiCount::new(1),
@@ -269,11 +346,18 @@ impl Default for GeneralConfig {
             english_mode: true,
             default_english: false,
             remember_mode_per_app: false,
+            double_shift_input: ThirdInputMethod::default(),
             full_width_punctuation: true,
             english_full_width_punctuation: false,
+            pair_punctuation: !cfg!(target_os = "macos"),
+            english_pair_punctuation: false,
+            half_width_symbols: String::new(),
             punct_commits: false,
+            aux_code_mode: "trigger".to_owned(),
             aux_code_key: qingjian_core::DEFAULT_AUX_CODE_KEY.to_string(),
+            aux_code_gather_key: qingjian_core::DEFAULT_AUX_GATHER_KEY.to_string(),
             aux_code_show: false,
+            aux_code_weighting: false,
             aux_code_keep_empty: true,
             scheme: String::new(),
             shuangpin_raw_preedit: false,
@@ -295,6 +379,7 @@ impl Default for GeneralConfig {
             input_log: true,
             learning: true,
             system_text_replacements: true,
+            menubar_indicator: true,
         }
     }
 }
@@ -445,6 +530,21 @@ impl GeneralConfig {
         self.scheme().is_on() && self.code().is_some()
     }
 
+    /// 辅码输入模式：`"direct"` 为双拼直接辅码，其余（含空串与 `"trigger"`）为引导键模式。
+    pub fn aux_code_mode(&self) -> qingjian_core::AuxCodeMode {
+        match self.aux_code_mode.trim() {
+            "direct" => qingjian_core::AuxCodeMode::Direct,
+            "" | "trigger" => qingjian_core::AuxCodeMode::Trigger,
+            other => {
+                tracing::warn!(
+                    mode = other,
+                    "unknown aux_code_mode, falling back to trigger"
+                );
+                qingjian_core::AuxCodeMode::Trigger
+            }
+        }
+    }
+
     /// 辅码触发键；写得不对（不是单个合法字符，或撞上当前翻页键 / 拼音隔音符 `'`）时退回缺省 `;`。
     pub fn aux_code_key(&self) -> char {
         let mut chars = self.aux_code_key.chars();
@@ -452,6 +552,22 @@ impl GeneralConfig {
             (Some(key), None) if qingjian_core::is_valid_aux_code_key(key, self.page_keys()) => key,
             _ => qingjian_core::DEFAULT_AUX_CODE_KEY,
         }
+    }
+
+    /// 双拼直接辅码聚拢键；写得不对时退回缺省 `/`。
+    pub fn aux_code_gather_key(&self) -> char {
+        let mut chars = self.aux_code_gather_key.chars();
+        match (chars.next(), chars.next()) {
+            (Some(key), None) if qingjian_core::is_valid_aux_code_key(key, self.page_keys()) => key,
+            _ => qingjian_core::DEFAULT_AUX_GATHER_KEY,
+        }
+    }
+
+    /// 设置里的候选字字重：100–900 取最近的整百，0 和范围外的为 `None`（用主题的）。
+    pub fn candidate_font_weight(&self) -> Option<u16> {
+        (100..=900)
+            .contains(&self.candidate_font_weight)
+            .then(|| ((self.candidate_font_weight + 50) / 100 * 100).min(900))
     }
 
     /// 夹到合法范围的每页候选数。
@@ -465,7 +581,7 @@ impl GeneralConfig {
             .clamp(1, qingjian_core::ENGLISH_CANDIDATES_MAX)
     }
 
-    /// 夹到 1–9 的英文最高位次；1 即不限制。
+    /// 夹到 1–[`MAX_PAGE_SIZE`] 的英文最高位次；1 即不限制。
     pub fn english_min_position(&self) -> usize {
         self.english_min_position.clamp(1, MAX_PAGE_SIZE)
     }

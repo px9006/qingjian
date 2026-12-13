@@ -28,39 +28,63 @@ description: 青简的全部设置保存在一个文本配置文件里：位置�
 | 配置项 | 设置界面 | 说明 |
 |---|---|---|
 | `[general] scheme` | 输入 → 拼音 | `pinyin`（全拼）、`xiaohe`、`ziranma`、`microsoft`、`sogou`、`abc`、`xiaolang`、`shoudao`、`jiajia`、`ziguang`、`zhuyin`，或自制方案的文件夹名 |
-| `[general] hold_selections` | 输入 → 分次选词先不上屏 | `true` / `false` |
+| `[general] double_shift_input` | 输入法切换 → 连按两次 Shift 切换第三输入法 | `off`（缺省，不启用）或 `vietnamese`（越南语；输入法实现完成后生效） |
+| `[general] hold_selections` | 输入 → 整段确认后上屏 | `true` / `false` |
+| `[general] zero_initial_abbreviation` | 输入 → 零声母简写 | `true` / `false`（缺省关）。全拼下零声母音节用一个字母代表：`aquan` 出「安全」、`e'liao` 出「饵料」。关着时切分与不带这一项完全一样 |
+| `[fuzzy]` 一节 | 输入 → 模糊音 | 十条内置规则 `z_zh` … `eng_ong` 各是 `true` / `false`；`custom` 是自定义规则的列表，如 `["ian=iang", "fa=hua"]`，`custom_off` 列其中暂时关掉的，见 [自定义规则](../input/fuzzy-and-shuangpin.md#自定义规则) |
+| `[auto_phrase] enabled` | 输入 → 五笔自动组词 → 自动学习五笔新词 | `true`（默认）/ `false`；只控制五笔连续组词，不影响拼音、双拼、已有词与词频学习 |
+| `[auto_phrase] max_chars` | 输入 → 五笔自动组词 → 最大词长 | 五笔组词最多 2～10 个汉字，默认 4；超出范围按边界值读取，不改变五笔码长，不限制拼音与双拼整段记忆 |
 | `[aux_code] enabled`、`scheme` | 输入 → 辅码 | `scheme` 写码表的文件名或方案的文件夹名，随包笔画码是 `stroke` |
+| `[general] aux_code_mode` | 输入 → 辅码模式 | `trigger`（引导键，缺省）或 `direct`（双拼万象式直接辅码；全拼自动回退引导键） |
+| `[general] aux_code_gather_key` | 输入 → 聚拢键 | 双拼直接辅码下 4 码后锁定「2+2」单字的键，缺省 `"/"` |
 | `[general] aux_code_keep_empty` | 输入 → 码删空后留在辅码 | `false` 为删空即退出 |
+| `[general] v_mode_clipboard_cb` | 快捷键 → v 模式用系统剪贴板作参数 | `true` / `false`，缺省 `false`：打开后 `vstat;cb`、`vcol;cb`、`vtrans;sort;cb` 里的 `cb` 换成系统剪贴板当前文本（换行、空格、分号、逗号、制表符都当参数分隔）；关着时 `cb` 只是普通参数 |
+| `[general] aux_code_weighting` | 输入 → 码段只调顺序，不筛候选 | `false`（缺省）：码段是过滤器，对不上码的词不出；`true`：码段只调顺序，对不上的词排到后面，一个都对不上时按音节拼出提示词 |
 | `[general] traditional_variant` | 候选 → 输出字形 | `off`、`taiwan`、`hongkong`、`standard`；0.2.1 及以前的 `traditional = true` 按 `taiwan` 读 |
 | `[general] emoji`、`kaomoji`、`symbols` | 候选 → emoji / 颜文字 / 符号 | `0`–`3`，缺省 3 / 1 / 1；以前写的 `emoji = true / false` 相当于 3 / 0 |
 | `[general] learning` | 候选 → 学习输入习惯 | `true` / `false` |
 | `[general] learning_language` | 候选 → 译文 | `off` 为不显示译词 |
 | `[general] english_in_chinese` | 候选 → 打拼音时也给英文词 | `true` / `false` |
 | `[general] english_max_in_chinese` | 候选 → 英文候选最多几个 | `1`–`4`，缺省 `4` |
-| `[general] english_min_position` | 候选 → 英文词最高排到第几位 | `1`–`9`，缺省 `1`（不限） |
+| `[general] english_min_position` | 候选 → 英文词从第几位排 | `1`–`9`，缺省 `1`（不限） |
+| `[general] show_english_pronunciation` | 候选 → 英文候选旁显示音标 | `true` / `false`（缺省） |
+| `[general] candidate_diff_highlight` | 外观 → 候选差异字高亮 | `true`（缺省）/ `false`；长候选（4 字及以上）里与首选不同的字换色标出，关掉后整条同色（macOS、Windows，青简渲染器） |
 | `[model] enabled` | 候选 → 本地整句模型 | `true` / `false`（缺省） |
-| `[model] name`、`zhiyi_tier` | 实验功能 → 用哪个模型、知意的档位 | `name`：`tongbian`（缺省）、`zhiyi`，选了没下载的不用模型（旧的 `zhiwei` 按 `tongbian` 读）；`zhiyi_tier`：`saver`、`balanced`（缺省）、`accurate` |
+| `[model] name`、`zhiyi_model`、`zhiyi_tier` | 实验功能 → 用哪个模型、知意档位、知意性能模式 | `name`：`tongbian`（缺省）、`zhiyi`，选了没下载的不用模型（旧的 `zhiwei` 按 `tongbian` 读）；`zhiyi_model`：`zhiyi-flash`（知意·均衡，推荐）、`zhiyi-feather`（知意·轻量）、`zhiyi-pumpkin`（知意·高精），旧版 `zhiyi`（1.4V2-Long-L12，已弃用）仍兼容；`zhiyi_tier`：`auto`（macOS：插电准确、电池均衡、低电量省电；其它平台回退为 `balanced`）、`saver`、`balanced`（缺省）、`accurate` |
 | `[model] context_memory_seconds` | 只在配置文件里 | 应用不给光标前文时，刚打的字算作前文的时长，缺省 60，0 为一直算 |
-| `[general] english_mode` | 中英文 → 英文模式 | `false` 为固定中文 |
-| `[shortcut] switch_mode` | 中英文 → 切换键 | 列表，如 `["shift", "control"]` |
-| `[general] default_english`、`remember_mode_per_app` | 中英文 → 默认英文模式、按应用记住中英模式 | `true` / `false` |
-| `[general] shift_letter` | 中英文 → Shift + 字母 | `passthrough`（交给应用，缺省）或 `compose`（进组句） |
-| `[general] punct_commits` | 中英文 → 标点先上屏候选 | `true` / `false` |
+| `[general] english_mode` | 输入法切换 → 英文模式 | `false` 为固定中文 |
+| `[shortcut] switch_mode` | 输入法切换 → 切换键 | 列表，如 `["shift", "control"]` |
+| `[general] default_english`、`remember_mode_per_app` | 输入法切换 → 默认英文模式、按应用记住中英模式 | `true` / `false` |
+| `[general] shift_letter` | 输入法切换 → Shift + 字母 | `passthrough`（交给应用，缺省）或 `compose`（进组句） |
+| `[general] u_mode_stroke_hint` | 问字（`u` 模式）→ 候选旁的笔顺提示 | `true` / `false`，缺省 `true`：`u` 模式按笔顺找字时，候选旁的小字给出这个字的标准笔顺，打错一笔时可以对照着看。关掉后那行小字不出 |
+| `[general] punct_commits` | 输入法切换 → 标点先上屏候选 | `true` / `false` |
+| `[general] menubar_indicator` | 输入法切换 → 菜单栏 → 显示中 / 英状态项 | `true`（缺省）/ `false`，隐藏菜单栏的「中 / 英」状态项（仅 macOS） |
 | `[general] preedit` | 外观 → 拼音显示位置 | `both`、`inline`、`window` |
 | `[general] page_keys` | 快捷键 → 翻页键 | `"[]"`、`",."`、`"-="` |
 | `[shortcut] extra_page_keys` | 快捷键 → 额外翻页键 | 列表，如 `["[]", ",.", "-="]`，缺省为空 |
 | `[shortcut] extra_candidate_navigation` | 快捷键 → Emacs 风格候选键（macOS） | `false`（默认）或 `true` |
 | `[shortcut] highlight_keys` | 快捷键 → 高亮移动键 | 上下或左右 |
 | `[shortcut] toggle_punctuation` | 快捷键 → Ctrl + . 切换全半角标点 | 空串为关闭，`"ctrl+."` 为 Ctrl + 句号；也可写成修饰键加字母、数字或句号，如 `"ctrl+shift+."` |
+| `[shortcut] next_word` | 快捷键 → 按词跳快捷键 | 打长句时按它把首选整句的第一个词定下来，候选换成下一个词的，退格撤回；缺省 `"ctrl+v"`，空串为关闭，也可写成修饰键加字母或数字。只在打字时拿走这个组合，没在打字时照常交给应用。macOS、Windows 用 |
+| `[shortcut] syllable_jump` | 快捷键 → 按音节首字母跳光标 | `true`（缺省）/ `false`；打拼音时按 `Ctrl + 字母`（macOS 为 `⌃ + 字母`）跳到对应首字母音节前，连按循环；已配的快捷键优先，未匹配到音节时交还应用。macOS、Windows 用 |
+| `[shortcut] pick_char` | 快捷键 → 以词定字 | 组合键（如 `"ctrl+e"`），缺省空为关闭；按下取高亮候选的第一个字，带 `Shift` 取最后一个字，整段拼音随之结束；不能与翻页键相同。只有 Windows 用 |
+| `[shortcut] single_chars` | 快捷键 → 单字模式快捷键 | 打拼音时按它候选只列单字，再按一次恢复，上屏后自动恢复；缺省 `"ctrl+d"`，空串为关闭，也可写成修饰键加字母或数字。只在打字时拿走这个组合。只有 Windows 用 |
 | `[shortcut] toggle_traditional` | 快捷键 → Ctrl + Shift + F 切换简繁输出 | 空串为关闭（缺省），`"ctrl+shift+f"` 为 Ctrl + Shift + F；也可写成修饰键加字母或数字。只有 Windows 用 |
+| `[clipboard] enabled`、`edge` | 实验功能 → 青简剪贴板 | `enabled` 缺省 `false`；`edge`：`top`、`bottom`（缺省）、`left`、`right` |
+| `[clipboard] history_limit` | 实验功能 → 最多保留 | 缺省 `1000`，超了删最旧的；改小会立刻删 |
+| `[clipboard] paused`、`excluded_apps` | 实验功能 → 暂停记录、不记录这些程序 | `paused` 缺省 `false`；`excluded_apps` 写程序名，不分大小写，缺省是常见的密码管理器 |
+| `[clipboard] sync_enabled`、`sync_neon` | 实验功能 → 局域网同步、同步时显示霓虹灯 | `sync_enabled` 缺省 `false`，`sync_neon` 缺省 `true` |
+| `[clipboard] device_name` | 剪贴板面板 → 设备 → 这台设备的名字 | 空串用随机的默认名 |
+| `[shortcut] clipboard` | 实验功能 → 呼出剪贴板 | 缺省 Windows 是 `"ctrl+alt+v"`，macOS 是 `"cmd+shift+v"`；至少两个修饰键（macOS、Windows） |
 | `[shortcut] translate_selection` | 快捷键 → 翻译选中文字 | 如 `"alt+shift+t"` |
 | `[shortcut] predict` | 快捷键 → 按需 AI 联想 | 完整的组合键，设置界面只改修饰键 |
+| `[shortcut] pronounce` | 快捷键 → 发音（朗读高亮的候选） | 缺省不绑定（关闭），建议 `"ctrl+alt+p"`；空串也关闭。只在组句且有候选时接管，其余时候这个组合照常交给应用。只有 Windows 发声 |
 | `[predict]` 一节 | 云服务 | 见下文 |
 | `[general] input_log` | 高级 → 记录输入日志 | `true` / `false` |
 
 ### 英文候选的应用名单
 
-英文模式只在哪些应用里给候选，由配置文件里 `apps` 一段的名单决定（「设置 → 中英文 → 只在写字的应用里给」打开时）。名单里每一项附有说明，按说明增减应用即可。
+英文模式只在哪些应用里给候选，由配置文件里 `apps` 一段的名单决定（「设置 → 输入法切换 → 只在写字的应用里给」打开时）。名单里每一项附有说明，按说明增减应用即可。
 
 ## AI 服务
 

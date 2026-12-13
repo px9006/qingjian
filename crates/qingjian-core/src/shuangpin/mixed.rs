@@ -18,19 +18,26 @@ const MAX_PATHS: usize = 8;
 impl Layout {
     /// 混输解码：纯双拼、整段全拼、以及两者在音节边界上交替的读法，按这个顺序返回（都解不动的尾巴留在各自结果里）。
     /// 纯双拼那条与 `decode_fuzzy` 完全相同，混输关掉时行为不变。
-    pub fn decode_mixed(&self, keys: &str, fuzzy: FuzzyRules) -> Vec<Decoded> {
-        let mut readings = vec![self.decode_fuzzy(keys, fuzzy)];
-        if let Some(full) = full_pinyin(keys) {
+    pub fn decode_mixed(&self, keys: &str, fuzzy: &FuzzyRules) -> Vec<Decoded> {
+        let extra = fuzzy.virtual_syllables();
+        let fuzzy_trie = (!extra.is_empty()).then(|| parser::SyllableTrie::build(&extra));
+        let mut readings = self.decode_all_fuzzy(keys, fuzzy);
+        if let Some(full) = full_pinyin(keys, fuzzy_trie.as_ref()) {
             push_reading(&mut readings, full);
         }
-        for hybrid in self.hybrids(keys, fuzzy) {
+        for hybrid in self.hybrids(keys, fuzzy, fuzzy_trie.as_ref()) {
             push_reading(&mut readings, hybrid);
         }
         readings
     }
 
     /// 在音节边界上交替的读法：每一位都可以按双拼两键切，也可以按全拼一到六个字母切。
-    fn hybrids(&self, keys: &str, fuzzy: FuzzyRules) -> Vec<Decoded> {
+    fn hybrids(
+        &self,
+        keys: &str,
+        fuzzy: &FuzzyRules,
+        fuzzy_trie: Option<&parser::SyllableTrie>,
+    ) -> Vec<Decoded> {
         let chars: Vec<char> = keys.chars().collect();
         let mut states: Vec<Vec<Vec<Unit>>> = vec![Vec::new(); chars.len() + 1];
         states[0].push(Vec::new());
@@ -71,7 +78,8 @@ impl Layout {
                     if !text.chars().all(|ch| ch.is_ascii_lowercase()) {
                         break;
                     }
-                    let complete = parser::is_syllable(&text);
+                    let complete = parser::is_syllable(&text)
+                        || fuzzy_trie.is_some_and(|trie| trie.contains(&text));
                     let partial = !complete
                         && index + len == chars.len()
                         && parser::is_syllable_prefix(&text);
@@ -100,8 +108,8 @@ impl Layout {
 /// 整段按全拼切的读法：`parser::segment` 里第一条每个音节都打完（或只有末尾没打完）的切分。
 /// 不含只靠简拼凑出来的切分：双拼键串常能被读成一串声母（`nihc` → `ni'h'c`），那种读法会
 /// 把双拼本身读出的词挤下去（#374）。
-fn full_pinyin(keys: &str) -> Option<Decoded> {
-    let segmentations = parser::segment(keys).ok()?;
+fn full_pinyin(keys: &str, fuzzy_trie: Option<&parser::SyllableTrie>) -> Option<Decoded> {
+    let segmentations = parser::segment_with_extra(keys, fuzzy_trie).ok()?;
     let segmentation = segmentations.into_iter().find(|segmentation| {
         segmentation
             .syllables
@@ -179,7 +187,7 @@ mod tests {
 
     #[test]
     fn keeps_the_pure_shuangpin_reading_first() {
-        let readings = Scheme::Xiaohe.decode_mixed("nihc", FuzzyRules::default());
+        let readings = Scheme::Xiaohe.decode_mixed("nihc", &FuzzyRules::default());
         assert_eq!(pinyins(&readings)[0], "ni'hao");
         assert!(readings[0].is_complete());
     }
@@ -189,7 +197,7 @@ mod tests {
         // `nihc` 按全拼只能读成 ni'h'c 这种一串声母（简拼），不能算第二种读法，
         // 否则 你还吃 会把 你好 挤下去；`dajx` 同理（打鸡血 vs 大家）。
         for keys in ["nihc", "dajx", "womf"] {
-            let readings = Scheme::Xiaohe.decode_mixed(keys, FuzzyRules::default());
+            let readings = Scheme::Xiaohe.decode_mixed(keys, &FuzzyRules::default());
             assert_eq!(
                 pinyins(&readings).len(),
                 1,
@@ -201,21 +209,21 @@ mod tests {
 
     #[test]
     fn adds_the_full_pinyin_reading() {
-        let readings = Scheme::Xiaohe.decode_mixed("nihao", FuzzyRules::default());
+        let readings = Scheme::Xiaohe.decode_mixed("nihao", &FuzzyRules::default());
         assert!(pinyins(&readings).contains(&"ni'hao".to_owned()));
     }
 
     #[test]
     fn mixes_readings_inside_one_input() {
         // 前半双拼（wo、de 正好也像全拼）、后半只可能是全拼（ming zi）
-        let readings = Scheme::Xiaohe.decode_mixed("wodemingzi", FuzzyRules::default());
+        let readings = Scheme::Xiaohe.decode_mixed("wodemingzi", &FuzzyRules::default());
         assert!(pinyins(&readings).contains(&"wo'de'ming'zi".to_owned()));
     }
 
     #[test]
     fn readings_are_unique_and_bounded() {
         let readings =
-            Scheme::Xiaohe.decode_mixed("zhonghuarenmingongheguo", FuzzyRules::default());
+            Scheme::Xiaohe.decode_mixed("zhonghuarenmingongheguo", &FuzzyRules::default());
         let mut unique = pinyins(&readings);
         let count = unique.len();
         unique.sort();

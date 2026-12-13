@@ -2,11 +2,14 @@
 
 mod adaptive;
 mod color;
+mod decorations;
 mod font;
 mod keyboard;
 mod material;
+mod menu;
 mod meta;
 pub(crate) mod node;
+mod panel;
 mod status;
 mod text;
 mod windows;
@@ -17,10 +20,13 @@ use serde::Deserialize;
 
 pub(crate) use adaptive::Adaptive;
 pub(crate) use color::{ColorRef, ColorSpec, ColorValue};
+pub(crate) use decorations::DecorationsSpec;
 pub(crate) use font::{BundledFont, FontRef, FontStyle};
 pub(crate) use keyboard::KeyboardSpec;
 pub(crate) use material::{MaterialAppearance, MaterialSpec};
+pub(crate) use menu::MenuSpec;
 pub(crate) use meta::{LockedAppearance, Meta};
+pub(crate) use panel::PanelSpec;
 pub(crate) use status::StatusSpec;
 pub(crate) use text::TextSettings;
 pub(crate) use windows::Windows;
@@ -59,4 +65,10 @@ pub(crate) struct ThemeFile {
     pub(crate) status: StatusSpec,
 
     pub(crate) keyboard: KeyboardSpec,
+
+    pub(crate) panel: PanelSpec,
+
+    /// 候选右键菜单的样式；不写就用控件自己的浅色 / 深色配色。
+    #[serde(default)]
+    pub(crate) menu: MenuSpec,
 }

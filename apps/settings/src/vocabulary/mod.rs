@@ -22,7 +22,7 @@ use qingjian_core::{Language, Translator, VocabularySummary};
 use qingjian_learning::figures::recent_start;
 use qingjian_learning::{LoggedEncounter, UsageStats, VocabularyBook, VocabularyEntry};
 use qingjian_platform::GeneralConfig;
-use qingjian_translate::Glossary;
+use qingjian_translate::{Glossary, downloaded_glossary};
 
 use crate::i18n::{tr, tr_args};
 use crate::stats::language_name;
@@ -71,7 +71,9 @@ impl Vocabulary {
     /// 学习语言关着为 `None`。
     pub fn load(general: &GeneralConfig) -> Option<Self> {
         let mut vocabulary = Self::with_book(VocabularyBook::open(path()), language(general)?);
-        let dir = paths::user_dir().unwrap_or_default();
+        let dir = paths::user_dirs()
+            .map(|dirs| dirs.records())
+            .unwrap_or_default();
         vocabulary.typed_days = UsageStats::open(&dir)
             .days()
             .into_iter()
@@ -94,7 +96,7 @@ impl Vocabulary {
     pub fn with_book(book: VocabularyBook, language: Language) -> Self {
         let mut languages = vec![language];
         languages.extend(book.languages().into_iter().filter(|l| *l != language));
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         Self {
             book,
             view: View::default(),
@@ -198,7 +200,12 @@ impl Vocabulary {
     }
 
     /// 弹出存文件的窗口，把当前筛出来的词写进去；没选位置返回 `Ok(None)`。
-    pub fn export(&self, format: Format, query: &str) -> Result<Option<PathBuf>, String> {
+    pub fn export(
+        &self,
+        format: Format,
+        query: &str,
+        parent: Option<&bamboo_slip::ParentWindow>,
+    ) -> Result<Option<PathBuf>, String> {
         let words = self.matching(query);
         if words.is_empty() {
             return Err(tr("vocabulary.nothing_to_export").to_owned());
@@ -207,12 +214,14 @@ impl Vocabulary {
             "vocabulary.file_name",
             &[("date", &self.today), ("extension", &format.extension())],
         );
-        let Some(target) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title(tr("vocabulary.export_title"))
             .set_file_name(&name)
-            .add_filter(format.label(), &[format.extension()])
-            .save_file()
-        else {
+            .add_filter(format.label(), &[format.extension()]);
+        if let Some(parent) = parent {
+            dialog = dialog.set_parent(parent);
+        }
+        let Some(target) = dialog.save_file() else {
             return Ok(None);
         };
         // 补过中文的老记录导出时也带上
@@ -248,12 +257,17 @@ fn language(general: &GeneralConfig) -> Option<Language> {
     })
 }
 
-/// 英→中释义表：macOS 在 `Qingjian.app/Contents/Resources/`，其他平台在随包根的 `data/generated/`。
+/// 英→中释义表：下载的（`downloads/glossaries/`）优先；随包的 macOS 在 `Qingjian.app/Contents/Resources/`，其他平台在随包根的 `data/generated/`。
 fn english_glossary() -> Option<Glossary> {
-    let path = paths::mac_resources()
-        .into_iter()
-        .map(|dir| dir.join("glossary-zh.qj"))
-        .find(|path| path.is_file())
+    let path = paths::user_dirs()
+        .map(|dirs| downloaded_glossary(&dirs.downloads(), Language::Chinese))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            paths::mac_resources()
+                .into_iter()
+                .map(|dir| dir.join("glossary-zh.qj"))
+                .find(|path| path.is_file())
+        })
         .or_else(|| paths::bundled("data/generated/glossary-zh.qj"))?;
     Glossary::from_path(Language::Chinese, &path)
         .inspect_err(|error| tracing::warn!(%error, "英→中释义表读不了"))
@@ -261,5 +275,8 @@ fn english_glossary() -> Option<Glossary> {
 }
 
 fn path() -> PathBuf {
-    paths::user_dir().unwrap_or_default().join("user-vocab.tsv")
+    paths::user_dirs()
+        .map(|dirs| dirs.records())
+        .unwrap_or_default()
+        .join("user-vocab.tsv")
 }

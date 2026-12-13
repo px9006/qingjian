@@ -33,11 +33,12 @@ use crate::error::RenderError;
 use crate::text::{TextPainter, TextSize};
 use cache_key::CacheKey;
 use draw::EffectMask;
+pub(crate) use draw::ShadowCache;
 use tiny_skia::Pixmap;
 
 pub use box_paint::BoxPaint;
 pub use effect::{Effect, EffectKind};
-pub use fill::Fill;
+pub use fill::{Fill, NineSlice, SliceRepeat};
 pub use icon::Icon;
 pub use keyed::Keyed;
 pub use layer_place::LayerPlace;
@@ -126,6 +127,7 @@ impl Scene {
                 effects: Vec::new(),
                 transition: None,
                 fade: false,
+                enter: None,
                 anchor: false,
                 placed: None,
                 animation: None,
@@ -167,6 +169,18 @@ impl Scene {
         if let Some(context) = self.tree.get_node_context_mut(node) {
             context.effects = effects;
         }
+    }
+
+    /// 改一个节点的布局样式（布局之后按量出的位置挪内容，再布局一次）。
+    pub fn restyle(
+        &mut self,
+        node: NodeId,
+        edit: impl FnOnce(&mut Style),
+    ) -> Result<(), RenderError> {
+        let mut style = self.tree.style(node)?.clone();
+        edit(&mut style);
+        self.tree.set_style(node, style)?;
+        Ok(())
     }
 
     /// 把表格里的格子放到指定的行、列；`stretch` 时撑满所占的格子（横跨整行的高亮条）。
@@ -224,6 +238,11 @@ impl Scene {
                                 Visual::Text {
                                     text: content,
                                     style,
+                                }
+                                | Visual::RichText {
+                                    text: content,
+                                    style,
+                                    ..
                                 },
                             ..
                         }) if style.wrap => {
@@ -245,6 +264,11 @@ impl Scene {
                                 Visual::Text {
                                     text: content,
                                     style,
+                                }
+                                | Visual::RichText {
+                                    text: content,
+                                    style,
+                                    ..
                                 },
                             ..
                         }) => {

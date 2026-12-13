@@ -27,17 +27,20 @@ impl Router {
     pub fn configure_local_model(&mut self, dirs: ModelDirs, config: &LocalModelConfig) {
         self.model_dirs = dirs;
         self.applied_model = config.clone();
+        self.applied_model_stamp = self.model_dirs.stamp(config);
         self.apply_choice_tier();
         if config.enabled {
             self.load_local_model();
         }
     }
 
-    /// 热加载：开关或选的模型变了才重载 / 卸载，档位每次都套。
+    /// 热加载：开关、选的模型、知意版本或模型目录文件快照变了就重载 / 卸载，档位每次都套。
     pub(super) fn apply_model_config(&mut self, config: &LocalModelConfig) {
+        let stamp = self.model_dirs.stamp(config);
         let changed =
-            (config.enabled, config.name) != (self.applied_model.enabled, self.applied_model.name);
+            !config.loads_same_model(&self.applied_model) || stamp != self.applied_model_stamp;
         self.applied_model = config.clone();
+        self.applied_model_stamp = stamp;
         self.apply_choice_tier();
         if !changed {
             return;
@@ -46,6 +49,20 @@ impl Router {
         if config.enabled {
             self.load_local_model();
         }
+    }
+
+    /// 空闲轮询时看当前启用模型的目录文件有没有原地更新；变了就卸载重装。
+    pub(super) fn reload_model_if_files_changed(&mut self) {
+        if !self.applied_model.enabled {
+            return;
+        }
+        let stamp = self.model_dirs.stamp(&self.applied_model);
+        if stamp == self.applied_model_stamp {
+            return;
+        }
+        self.applied_model_stamp = stamp;
+        self.unload_local_model();
+        self.load_local_model();
     }
 
     fn apply_choice_tier(&mut self) {
@@ -61,7 +78,7 @@ impl Router {
         {
             return;
         }
-        let Some(files) = self.model_dirs.resolve(self.applied_model.name) else {
+        let Some(files) = self.model_dirs.resolve(&self.applied_model) else {
             tracing::info!("没有本地模型文件，不重排");
             return;
         };

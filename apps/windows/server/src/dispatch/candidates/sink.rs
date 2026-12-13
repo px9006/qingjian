@@ -21,8 +21,17 @@ pub struct RenderSettings {
     /// 候选字、译文字号（`[general] candidate_font_size` / `annotation_font_size`），盖过主题。
     pub font_sizes: (FontSize, FontSize),
 
+    /// 候选字字重（`[general] candidate_font_weight`，已取整到 100–900），盖过主题；`None` 用主题的。
+    pub candidate_weight: Option<u16>,
+
     /// 过渡动画（`[general] animations`）。
     pub animations: bool,
+
+    /// 竖排窗口在光标上方时倒着排（`[general] vertical_reverse_above`）。
+    pub reverse_above: bool,
+
+    /// 开启译文显示时横排固定预留译文行高度，避免有无译文切换时窗口高度来回跳动。
+    pub keep_annotation_line: bool,
 
     /// 用户主题目录的戳（`ThemeLibrary::stamp`）：主题文件改了它就变，UI 线程据此重读主题。
     pub themes_stamp: u64,
@@ -52,6 +61,11 @@ pub trait CandidateSink: Send {
 
     /// 收起还弹着的右键菜单（敲了键、候选窗收起）。
     fn close_menu(&self) {}
+
+    /// 候选窗口当前是不是在光标上方倒着排（1 号在最底，9 号在最顶）。
+    fn reversed(&self) -> bool {
+        false
+    }
 }
 
 /// 候选窗口上的鼠标操作（UI 线程经工人通道送给 Router）。

@@ -1,8 +1,8 @@
 //! 附加候选：日期时间等快捷项、中英混输的英文词与补全、emoji 与颜文字、符号。
 
 use super::{
-    EMOJI_PER_WORD, EMOJI_SCAN, ENGLISH_COMPLETIONS, Engine, KAOMOJI_PER_WORD, KEYWORD_SCAN,
-    Learner, MIN_COMPLETION_LETTERS,
+    EMOJI_PER_WORD, EMOJI_SCAN, ENGLISH_COMPLETIONS, Engine, INLINE_SHORTCUTS, KAOMOJI_PER_WORD,
+    KEYWORD_SCAN, Learner, MIN_COMPLETION_FREQUENCY, MIN_COMPLETION_LETTERS,
 };
 use crate::candidate::{Candidate, CandidateKind};
 use crate::custom_phrase::{CustomPhrase, expand_variables};
@@ -11,6 +11,37 @@ use crate::shortcut;
 use qingjian_dictionary::WordList;
 
 impl Engine {
+    /// 叹词的标准音（嗯 ng、哼 hng、噷 hm）不是拼音音节（音节表不收叹词写法，`n` / `m` 要留给简拼），
+    /// 整段正好是这几个键时按快捷候选给（#880）。双拼里 `ng` 是 neng，能 留在第一、嗯 排第二；
+    /// hm / hng 在双拼里是别的音、注音里不是这些键，都不给。
+    fn insert_interjection(&self, items: &mut Vec<Candidate>, scope: &str) {
+        if self.zhuyin {
+            return;
+        }
+        let shuangpin = self.shuangpin.is_some();
+        let (text, at) = match scope {
+            "ng" => ("嗯", usize::from(shuangpin)),
+            "hng" if !shuangpin => ("哼", 0),
+            // hm 也是 好吗 一类的简拼
+            "hm" if !shuangpin => ("噷", 1),
+            _ => return,
+        };
+        // 已经有这个字（九宫格选定了 ng、或词库按别的读音带出来排在后面）就挪上来，不另插一个
+        let candidate = match items.iter().position(|c| c.text == text) {
+            Some(found) if found <= at => return,
+            Some(found) => items.remove(found),
+            None => Candidate {
+                text: text.to_owned(),
+                kind: CandidateKind::Shortcut,
+                syllables: Vec::new(),
+                reading: None,
+                translation: None,
+                aux_code: None,
+            },
+        };
+        items.insert(at.min(items.len()), candidate);
+    }
+
     /// 精确匹配自定义输入码时，数字键应选择候选。
     pub(super) fn has_custom_phrase(&self) -> bool {
         !self.english_mode
@@ -27,7 +58,7 @@ impl Engine {
     /// 「置顶」按拼音加的那条，如 `he` → 和）在英文模式按空格上屏就是中文，与英文候选的语义冲突（#763）。
     /// 时间变量（`{year}` 这类）在这里按当时的时间换掉，候选窗显示与上屏的是同一串。
     pub(super) fn insert_custom_phrases(&self, items: &mut Vec<Candidate>) {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let texts: Vec<String> = self
             .scope_phrases()
             .into_iter()
@@ -62,35 +93,47 @@ impl Engine {
         phrases
     }
 
-    /// 日期 / 时间 / 星期这类快捷候选插在本地首选之后：`rq` 首选仍是词库里的词，快捷写法紧随其后。
+    /// 独立的日历缩写优先展示整组格式，其余快捷候选跟在本地首选之后。
+    ///
+    /// 整组前置只管全拼：双拼、注音、形码里 `sj` 这类是两个键的编码（自然码的 `sj` 出「三」），
+    /// 把日期时间整组压在前面会把这些词挤走，那几种方案仍旧只垫三条。
     pub(super) fn insert_shortcuts(&self, items: &mut Vec<Candidate>, scope: &str) {
+        let now = jiff::ZonedDateTime::now();
+        let phonetic_only = self.shuangpin.is_none() && !self.zhuyin && self.code.is_none();
+        if self.calendar_group_first
+            && phonetic_only
+            && self.composition.rest().is_empty()
+            && let Some(forms) = shortcut::calendar_forms(scope, &now)
+        {
+            items.splice(..0, shortcut::as_candidates(forms));
+            return;
+        }
         let expression_char =
             if self.zhuyin && crate::zhuyin::layout::map_key(self.modes().expression).is_some() {
                 '\0'
             } else {
                 self.modes().expression
             };
-        // 嗯 的标准音 ng 不是拼音音节（音节表不收叹词写法）；整段正好是 ng 时按快捷候选给它，排第一。
-        // 只认全拼：双拼与注音里这两个键是别的音
-        if scope == "ng" && self.shuangpin.is_none() && !self.zhuyin {
-            items.insert(
-                0,
-                Candidate {
-                    text: "嗯".to_owned(),
-                    kind: CandidateKind::Shortcut,
-                    syllables: Vec::new(),
-                    reading: None,
-                    translation: None,
-                    aux_code: None,
-                },
-            );
-        }
-        let shortcuts = shortcut::candidates(scope, expression_char, &jiff::Zoned::now());
+        self.insert_interjection(items, scope);
+        let shortcuts = shortcut::candidates_with_modes_and_clipboard(
+            scope,
+            expression_char,
+            &now,
+            true,
+            if self.v_clipboard_cb {
+                Some(self.clipboard.as_ref())
+            } else {
+                None
+            },
+        );
         if shortcuts.is_empty() {
             return;
         }
+        let inline = shortcuts.len().min(INLINE_SHORTCUTS);
+        let (head, tail) = shortcuts.split_at(inline);
         let position = items.len().min(1);
-        items.splice(position..position, shortcuts);
+        items.splice(position..position, head.iter().cloned());
+        items.extend(tail.iter().cloned());
     }
 
     /// 全拼打出了「日期 / 时间 / 星期」（排在前 [`KEYWORD_SCAN`] 个词里，配的 emoji 这些不算）：对应的快捷写法
@@ -100,7 +143,7 @@ impl Engine {
         if items.iter().any(|c| c.kind == CandidateKind::Shortcut) {
             return;
         }
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let found = items
             .iter()
             .enumerate()
@@ -116,18 +159,29 @@ impl Engine {
                 (!forms.is_empty()).then_some((i, forms))
             });
         if let Some((index, forms)) = found {
+            let candidates = shortcut::as_candidates(forms);
+            let inline = candidates.len().min(INLINE_SHORTCUTS);
+            let (head, tail) = candidates.split_at(inline);
             let position = index + 1;
-            items.splice(position..position, shortcut::as_candidates(forms));
+            items.splice(position..position, head.iter().cloned());
+            items.extend(tail.iter().cloned());
         }
     }
 
     /// 中英混输：整段输入是英文词就把它加进候选。
     /// 缺省作为拼音「不像话」（切不动、或除末尾外还有声母缩写 / 残缺音节）时排第一，否则排第二；
     /// 开了中文优先（`chinese_first`）整句 / 首个中文候选已经在前，英文词排第二。没有中文候选时总在第一。
-    /// 两字母的全大写缩写（`mp` → MP、`bm` → BM）是个例外：整段太短、几乎总是在打中文（门票 / 编码），
-    /// 这种让中文先；超过两个字母的正文英文（cargo / rust）照旧——按词频一刀切会把它们一起挤掉。
-    /// 例外只管**没选过**的英文词：用户选过的照旧排第一（选过 OK，下次敲 `ok` 还是 OK 在前）。
-    pub(super) fn insert_english(&self, items: &mut Vec<Candidate>, unlikely_pinyin: bool) {
+    /// 两字母英文词（`mp` → MP、`wm` → Wm、`cf` → cf）太短、中文模式下几乎总是在打双声母简拼，
+    /// 未选过时让中文先；用户选过一次该英文词（`english_weight > 0`）即恢复首位。
+    /// 整段不是精确英文词（仅前缀补全）且中文已有整词逐音节覆盖全部输入时（`wsm` → 为什么），
+    /// 补全不抢中文首位；仅末尾落单声母且中文已有整词时（`shij` / `wod` / `dans`）不出补全。
+    pub(super) fn insert_english(
+        &self,
+        items: &mut Vec<Candidate>,
+        unlikely_pinyin: bool,
+        whole_chinese: bool,
+        suppress_completions: bool,
+    ) {
         if !self.english_in_chinese {
             return;
         }
@@ -139,14 +193,6 @@ impl Engine {
         if text.contains('\'') {
             return;
         }
-        let english_candidate = |word: &str| Candidate {
-            text: word.to_owned(),
-            kind: CandidateKind::English,
-            syllables: Vec::new(),
-            reading: None,
-            translation: None,
-            aux_code: None,
-        };
         let word = lists.iter().find_map(|words| words.get(text));
         // 这段字母下用户选中文词（`key` → 可以）比选英文词的次数多：中文词留在第一，英文让到后面；
         // 拼音再不像话也是他自己教的
@@ -157,15 +203,15 @@ impl Engine {
             .filter(|c| c.kind == CandidateKind::Chinese)
             .map_or(0, |c| self.learner.choice_weight(text, &c.text));
         let english_weight = word.map_or(0, |w| self.learner.weight(w));
-        // 两字母全大写缩写（mp → MP、bm → BM）让中文先：整段太短，几乎总是在打中文。
-        // 但**不压过学习记录**：`ok` / `pc` / `ll` 同样满足「两个字母的全大写缩写」，一刀切会把它们一起
-        // 翻成中文；而且选过 OK 的用户下次敲 `ok` 本该还是它排第一。所以这条只对用户**没选过**的英文词生效
-        //（`record` 对英文候选也记次数，所以 `english_weight` 就是「选过没有」）。
-        let short_acronym = english_weight == 0
-            && text.len() <= 2
-            && word.is_some_and(|word| word.chars().all(|c| c.is_ascii_uppercase()));
-        let english_first =
-            !self.chinese_first && unlikely_pinyin && chosen <= english_weight && !short_acronym;
+        // 两字母英文词（元素符号 Wm / Hz、缩写 MP / cf / cs 等）在中文模式下几乎总是双声母简拼，
+        // 未选过时让中文先；选过一次（`english_weight > 0`）后照旧排第一（如 OK / cd）。
+        let short_english = english_weight == 0 && text.len() <= 2;
+        // 整段不是精确英文词、只是补全时，中文已有整词覆盖全部输入就不抢第一
+        let english_first = !self.chinese_first
+            && unlikely_pinyin
+            && chosen <= english_weight
+            && !short_english
+            && (word.is_some() || !whole_chinese);
         let mut position = if items.is_empty() || english_first {
             0
         } else {
@@ -173,23 +219,37 @@ impl Engine {
         };
         let mut budget = self.english_max_in_chinese;
         if let Some(word) = word {
-            items.insert(position, english_candidate(word));
+            items.insert(position, self.english_candidate(word));
             position += 1;
             budget -= 1;
         }
         // 英文补全：拼音不像话时（`compa` 切成 co'm'pa），整段多半是在打英文词的前面几个字母，补全紧跟在精确词之后；
-        // 个人词表在前，两张表里都有的只出一次。
-        if unlikely_pinyin && budget > 0 && text.len() >= MIN_COMPLETION_LETTERS {
+        // 个人词表在前且不限词频，随包表过滤掉低于 MIN_COMPLETION_FREQUENCY 的冷门词。
+        if !suppress_completions
+            && unlikely_pinyin
+            && budget > 0
+            && text.len() >= MIN_COMPLETION_LETTERS
+        {
             let mut budget = budget.min(ENGLISH_COMPLETIONS);
+            let bundled = self.english.as_ref().map(std::ptr::from_ref);
             for words in &lists {
+                let is_bundled = bundled == Some(std::ptr::from_ref(*words));
                 for word in words.complete(text, budget) {
+                    // 词频 0 是词表里手工收录的技术词（TailwindCSS / kubectl 等），按 Zipf 3.0 放行；
+                    // 有真实 wordfreq 统计但低于门槛的生僻词才过滤
+                    if is_bundled {
+                        let freq = words.frequency(&word.to_ascii_lowercase()).unwrap_or(0);
+                        if freq > 0 && freq < MIN_COMPLETION_FREQUENCY {
+                            break;
+                        }
+                    }
                     if items
                         .iter()
                         .any(|c| c.kind == CandidateKind::English && c.text == word)
                     {
                         continue;
                     }
-                    items.insert(position, english_candidate(word));
+                    items.insert(position, self.english_candidate(word));
                     position += 1;
                     budget -= 1;
                 }
@@ -200,27 +260,53 @@ impl Engine {
         }
     }
 
-    /// 有中文候选时把英文块挪到第 `english_min_position` 位（配置 `[general] english_min_position`，
-    /// 缺省 1 即不限制）。等整句也插进来之后再调：整句本身是中文，`cargo` 这类只有整句能读通时也得让位。
-    /// 没有中文候选（`github`）时英文照旧在最前。
+    /// 有中文候选时保证英文块不早于第 `english_min_position` 位（配置 `[general] english_min_position`，
+    /// 缺省 1 即不限制）。在整句、截断备选整句、单字首页保底等改变前排候选数的步骤之后再调一次，
+    /// 防止前排删词把英文块往前顺移；只把早于目标位的英文段（连同紧随其后的 emoji / 颜文字 / 符号）
+    /// 按原序往后挪，已被降权到目标位之后的英文不动。没有中文候选（`github`）时英文照旧在最前。
     pub(super) fn place_english(&self, items: &mut Vec<Candidate>) {
-        if self.english_min_position <= 1 || !items.iter().any(|c| c.kind == CandidateKind::Chinese)
+        if self.english_min_position <= 1
+            || !items
+                .iter()
+                .any(|c| matches!(c.kind, CandidateKind::Chinese | CandidateKind::Sentence))
         {
             return;
         }
-        let mut english = Vec::new();
-        items.retain(|c| {
-            if c.kind != CandidateKind::English {
-                return true;
-            }
-            english.push(c.clone());
-            false
-        });
-        if english.is_empty() {
+        let target = self.english_min_position - 1;
+        let scan_end = target.min(items.len());
+        if !items[..scan_end]
+            .iter()
+            .any(|c| c.kind == CandidateKind::English)
+        {
             return;
         }
-        let position = (self.english_min_position - 1).min(items.len());
-        items.splice(position..position, english);
+        let mut kept = Vec::with_capacity(items.len());
+        let mut moved = Vec::new();
+        let mut in_moved_run = false;
+        let mut iter = items.drain(..).enumerate().peekable();
+        while let Some((index, candidate)) = iter.next() {
+            if candidate.kind == CandidateKind::English && (index < target || in_moved_run) {
+                moved.push(candidate);
+                in_moved_run = true;
+                while iter.peek().is_some_and(|(_, next)| {
+                    matches!(
+                        next.kind,
+                        CandidateKind::Emoji | CandidateKind::Kaomoji | CandidateKind::Symbol
+                    )
+                }) {
+                    if let Some((_, attached)) = iter.next() {
+                        moved.push(attached);
+                    }
+                }
+            } else {
+                in_moved_run = false;
+                kept.push(candidate);
+            }
+        }
+        drop(iter);
+        let position = target.min(kept.len());
+        kept.splice(position..position, moved);
+        *items = kept;
     }
 
     /// 给英文候选用的词表，个人的在前、随包的在后；一张都没有就是空。
@@ -293,7 +379,10 @@ fn insert_following(
         index += 1;
         if !matches!(
             item.kind,
-            CandidateKind::Chinese | CandidateKind::Sentence | CandidateKind::English
+            CandidateKind::Chinese
+                | CandidateKind::Code
+                | CandidateKind::Sentence
+                | CandidateKind::English
         ) {
             continue;
         }

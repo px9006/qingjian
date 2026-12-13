@@ -4,6 +4,7 @@
 //! 本地整句模型在 `rescore`，形码码表在 `code`，符号面板在 `panel`。
 
 mod candidates;
+pub mod clipboard_source;
 mod composed;
 mod config;
 mod key;
@@ -24,12 +25,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use qingjian_core::candidate::arrows::Focus;
-use qingjian_core::{Engine, Grid};
+use qingjian_core::{Engine, Grid, TelexComposer};
 use qingjian_platform::logs::CompositionTrace;
 use qingjian_platform::protocol::{
-    ClientMessage, Frame, IndicatorState, InputSettings, ScreenRect, ServerMessage, SessionId,
+    CaretEdit, ClientMessage, Frame, IndicatorState, InputSettings, ScreenRect, ServerMessage,
+    SessionId,
 };
-use qingjian_platform::{LocalModelConfig, SchemeSlot};
+use qingjian_platform::{LocalModelConfig, LogLevel, SchemeSlot};
 use qingjian_render::Mode;
 
 pub use self::candidates::{
@@ -47,7 +49,7 @@ pub use self::rescore::{ModelDirs, find_model};
 use self::rescore::{ModelLoader, RescoreState};
 pub use self::schemes::find_bundled_schemes;
 use self::session::SessionInfo;
-pub use self::status::{NoopStatusSink, StatusEvent, StatusSink, StatusView};
+pub use self::status::{IndicatorMenu, NoopStatusSink, StatusEvent, StatusSink, StatusView};
 use self::translate::Translation;
 
 /// 学习数据落盘间隔（与 macOS 壳一致）；Server 没有定时器，借消息节拍看时间。
@@ -82,14 +84,21 @@ pub struct Router {
     /// 「翻译选中文字」请求号计数器。
     selection_seq: u64,
 
+    /// 这一键要 DLL 对文档做的成对符号编辑（#928），随这次 `KeyResult` 带走。
+    pending_caret: Option<CaretEdit>,
+
     /// 整句补全（preedit 右侧、Tab 上屏）；缓冲变化时清空。
     sentence: Option<String>,
 
     /// 删候选后的屏幕提示，随下一帧下发、下一次按键清。
     notice: Option<String>,
 
-    /// 用户从菜单发起、正在等待的模型译文生成（请求序号、候选）。
-    candidate_translation: Option<(u64, qingjian_core::Candidate)>,
+    /// 用户从菜单发起、正在等待的模型译文生成；第三项是独立输入法指定的目标语言，中文候选为 `None`。
+    candidate_translation: Option<(
+        u64,
+        qingjian_core::Candidate,
+        Option<qingjian_core::Language>,
+    )>,
 
     /// 当前高亮候选在布局里的下标（跨页）。
     highlight: usize,
@@ -118,15 +127,30 @@ pub struct Router {
     /// 当前中英模式（`true` 英文）；按应用记忆时是 `mode_session` 对应的那份。
     english: bool,
 
+    /// 当前是否为越南语第三输入法。
+    vietnamese_mode: bool,
+
+    /// 越南语 Simple Telex 当前词。
+    vietnamese: TelexComposer,
+
+    /// 越南语输入候选词表。
+    vietnamese_words: Option<qingjian_dictionary::WordList>,
+
+    /// 越南语候选的中文释义：个人模型译词优先，随包反向词库兜底。
+    vietnamese_glossary: Option<qingjian_translate::LayeredTranslator>,
+
     /// 最近同步中英状态的会话，与持有组句的 `focused` 分开，切模式不抢走待上屏的组句。
     mode_session: Option<SessionId>,
 
     /// 应用 exe 名（小写）到中英状态；会话断开仍保留，Server 重启后清空。
-    app_modes: HashMap<String, bool>,
+    app_modes: HashMap<String, (bool, bool)>,
 
-    /// 当前输入法是不是青简：有 DLL 来取模式就是，切成别的输入法时收起。状态条只在这时显示；
-    /// 应用退出不影响它，状态条是桌面常驻的。
+    /// 当前输入法是不是青简：有 DLL 来取模式就是，切成别的输入法或前台切到无青简窗口后收起。状态条只在这时显示。
     ime_active: bool,
+
+    /// 来自前台青简 DLL 的活跃消息单调序号（`SyncMode` / `ModeChanged` / `Key` / `Poll` / `Selection`）；
+    /// 与 UI 线程共享，用来在切窗宽限期后无竞态地确认新前台是否还在用青简。
+    ime_activity_seq: u64,
 
     /// 聚焦会话最近报来的光标矩形；云联想异步到达时按它原地重摆候选窗口。
     last_rect: Option<ScreenRect>,
@@ -155,6 +179,9 @@ pub struct Router {
     /// 上次套用的 `[model]`，变了才重载 / 卸载。
     applied_model: LocalModelConfig,
 
+    /// 当前启用模型的目录文件快照：原地更新或补齐模型文件时自动热重载。
+    applied_model_stamp: qingjian_platform::ModelFilesStamp,
+
     /// DLL 报来的聚焦会话光标前文：云联想按它带 `before` 上下文。TSF 只读光标前文，
     /// `after` 恒为空；组句结束 / 焦点切换即作废（新的组句 DLL 会再送）。
     surrounding_before: String,
@@ -170,8 +197,9 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(engine: Engine, config: RouterConfig) -> Self {
+    pub fn new(mut engine: Engine, config: RouterConfig) -> Self {
         let english = config.english_mode && config.default_english;
+        engine.set_pair_punctuation(config.pair_punctuation, config.english_pair_punctuation);
         Self {
             engine,
             config: RouterConfig {
@@ -185,6 +213,7 @@ impl Router {
             pending_selection: None,
             clicked: None,
             selection_seq: 0,
+            pending_caret: None,
             sentence: None,
             notice: None,
             candidate_translation: None,
@@ -197,9 +226,14 @@ impl Router {
             candidates: Box::new(NoopSink),
             status: Box::new(NoopStatusSink),
             english,
+            vietnamese_mode: false,
+            vietnamese: TelexComposer::default(),
+            vietnamese_words: None,
+            vietnamese_glossary: None,
             mode_session: None,
             app_modes: HashMap::new(),
             ime_active: false,
+            ime_activity_seq: 0,
             last_rect: None,
             last_shown: None,
             panel: None,
@@ -210,6 +244,7 @@ impl Router {
             scheme_slot: SchemeSlot::default(),
             model_loader: None,
             applied_model: LocalModelConfig::default(),
+            applied_model_stamp: Vec::new(),
             surrounding_before: String::new(),
             rescore: RescoreState::default(),
             key_hint: KeyHintState::default(),
@@ -227,12 +262,25 @@ impl Router {
             toggle_punctuation: self.config.toggle_punctuation,
             switch_mode: self.config.switch_mode,
             english_mode: self.config.english_mode,
+            double_shift_input: self.config.double_shift_input,
             shift_letter_compose: self.config.shift_letter_compose,
             restore_mode: self.config.default_english || self.config.remember_mode_per_app,
             toggle_traditional: self.config.toggle_traditional,
             english_candidates: self.config.english_candidates_in(app),
             predict: (self.config.cloud_enabled && self.engine.prediction_enabled())
                 .then_some(self.config.predict),
+            pronounce: self.config.pronounce,
+            show_english_pronunciation: self.config.show_english_pronunciation,
+            single_chars: self.config.single_chars,
+            next_word: self.config.next_word,
+            syllable_jump: self.config.syllable_jump,
+            // 系统界面宿主里那扇 TSF 进程内候选窗由 DLL 自己画，字号 / 字重 / 动画只能由 Server 告诉它。
+            candidate_font_size: self.config.font_sizes.0,
+            annotation_font_size: self.config.font_sizes.1,
+            candidate_weight: self.config.candidate_weight,
+            reverse_above: self.config.reverse_above,
+            tsf_log: self.config.log_level == LogLevel::Debug,
+            zhuyin: self.config.zhuyin,
         }
     }
 
@@ -250,6 +298,17 @@ impl Router {
     pub fn set_candidate_sink(&mut self, sink: Box<dyn CandidateSink>) {
         sink.configure(self.config.render_settings());
         self.candidates = sink;
+    }
+
+    pub fn set_vietnamese_words(&mut self, words: Option<qingjian_dictionary::WordList>) {
+        self.vietnamese_words = words;
+    }
+
+    pub fn set_vietnamese_glossary(
+        &mut self,
+        glossary: Option<qingjian_translate::LayeredTranslator>,
+    ) {
+        self.vietnamese_glossary = glossary;
     }
 
     /// 直接碰 Engine：测试里改模式键这类启动时才设的开关。

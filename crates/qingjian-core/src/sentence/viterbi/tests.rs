@@ -547,3 +547,128 @@ fn alternatives_reach_the_head_of_the_sentence_not_just_its_tail() {
     let tail_only = texts[1..9].iter().filter(|t| t.starts_with(&tail)).count();
     assert!(tail_only <= 2, "{texts:?}");
 }
+
+#[test]
+fn convert_lattice_picks_best_boundary_across_dag_and_handles_placeholders() {
+    // 6 个字节的 DAG，两条竞争边界：
+    // 路径 A：0..2 (lv/ku) + 2..6 (guan) -> 「旅馆」（两音节整词）
+    // 路径 B：0..3 (kui) + 3..6 (tan) -> 「窥」「探」（两单字，低频）
+    let dictionary =
+        Dictionary::parse("旅馆\tlv guan\t9000\n窥\tkui\t100\n探\ttan\t100\n").unwrap();
+    let graph = vec![
+        vec![
+            super::super::LatticeEdge {
+                to: 2,
+                patterns: vec![
+                    SyllablePattern::complete("lv"),
+                    SyllablePattern::complete("ku"),
+                ],
+                penalty: 0.0,
+                aux: None,
+            },
+            super::super::LatticeEdge {
+                to: 3,
+                patterns: vec![SyllablePattern::complete("kui")],
+                penalty: 0.0,
+                aux: None,
+            },
+        ],
+        Vec::new(),
+        vec![super::super::LatticeEdge {
+            to: 6,
+            patterns: vec![SyllablePattern::complete("guan")],
+            penalty: 0.0,
+            aux: None,
+        }],
+        vec![super::super::LatticeEdge {
+            to: 6,
+            patterns: vec![SyllablePattern::complete("tan")],
+            penalty: 0.0,
+            aux: None,
+        }],
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut cache = SpanCache::default();
+    let conversion = convert_lattice(
+        &SearchInput::new(
+            &[&dictionary],
+            &NoLanguageModel,
+            Personal::NONE,
+            |_| 0,
+            |_, _| 0.0,
+        ),
+        &graph,
+        8,
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(conversion.text, "旅馆");
+    assert_eq!(conversion.syllables, ["lv", "guan"]);
+
+    // 词库查不到的孤立音节用占位符兜底，不中断整条路径
+    let unknown_graph = vec![
+        vec![super::super::LatticeEdge {
+            to: 2,
+            patterns: vec![SyllablePattern::complete("fo")],
+            penalty: 0.0,
+            aux: None,
+        }],
+        Vec::new(),
+    ];
+    let fallback = convert_lattice(
+        &SearchInput::new(
+            &[&dictionary],
+            &NoLanguageModel,
+            Personal::NONE,
+            |_| 0,
+            |_, _| 0.0,
+        ),
+        &unknown_graph,
+        8,
+        &mut cache,
+    )
+    .unwrap();
+    assert!(fallback.has_placeholder());
+    assert_eq!(fallback.text, "fo");
+}
+
+#[test]
+fn path_weight_bonus_prevents_single_char_stacking_over_chosen_word() {
+    struct WeixinModel;
+    impl LanguageModel for WeixinModel {
+        fn log_prob(&self, previous: Option<&str>, word: &str) -> Option<f64> {
+            match (previous, word) {
+                // 冷启动时 微信（-6.0）优于 为 + 新（-3.5 + -3.5 = -7.0）
+                (None, "微信") => Some(-6.0),
+                (None, "为") => Some(-3.5),
+                (Some("为"), "新") => Some(-3.5),
+                _ => None,
+            }
+        }
+    }
+    let dictionary =
+        Dictionary::parse("微信\twei xin\t5000\n为\twei\t90000\n新\txin\t90000\n").unwrap();
+    let patterns = complete(&["wei", "xin"]);
+    let conversion = convert(
+        &SearchInput::new(
+            &[&dictionary],
+            &WeixinModel,
+            Personal::NONE,
+            // 三个词都打满用户词频上限：两单字不能再靠多吃一份 weight_bonus 反超两字整词
+            |text| {
+                if matches!(text, "微信" | "为" | "新") {
+                    20
+                } else {
+                    0
+                }
+            },
+            |_, _| 0.0,
+        ),
+        &patterns,
+        &mut SpanCache::default(),
+    )
+    .unwrap();
+    assert_eq!(conversion.text, "微信");
+    assert_eq!(conversion.word_count(), 1);
+}

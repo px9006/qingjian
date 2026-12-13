@@ -1,4 +1,4 @@
-use qingjian_dictionary::{Dictionary, WordList};
+use qingjian_dictionary::{CodeTable, Dictionary, WordList};
 
 use super::{Forgotten, Learner};
 use crate::candidate::Candidate;
@@ -30,12 +30,14 @@ impl MutedLearner {
         self.private = private;
     }
 
-    pub(in crate::engine) fn set_disabled(&mut self, disabled: bool) {
+    pub(in crate::engine) fn set_disabled(&mut self, disabled: bool) -> bool {
+        let changed = self.disabled != disabled;
         self.disabled = disabled;
+        changed
     }
 
     /// 两个开关任一生效就不写。
-    fn muted(&self) -> bool {
+    pub(in crate::engine) fn muted(&self) -> bool {
         self.private || self.disabled
     }
 
@@ -64,6 +66,10 @@ impl Learner for MutedLearner {
         self.inner.weight(text)
     }
 
+    fn has_weights(&self) -> bool {
+        self.inner.has_weights()
+    }
+
     fn record_choice(&mut self, input: &str, reading: &str, text: &str) {
         if !self.muted() {
             self.inner.record_choice(input, reading, text);
@@ -72,6 +78,10 @@ impl Learner for MutedLearner {
 
     fn choice_weight(&self, input: &str, text: &str) -> u32 {
         self.inner.choice_weight(input, text)
+    }
+
+    fn has_choices_for(&self, input: &str) -> bool {
+        self.inner.has_choices_for(input)
     }
 
     fn record_raw(&mut self, input: &str) {
@@ -110,6 +120,16 @@ impl Learner for MutedLearner {
 
     fn user_words(&self) -> Option<&Dictionary> {
         self.inner.user_words()
+    }
+
+    fn learn_code_word(&mut self, scheme: &str, text: &str, code: &str) {
+        if !self.muted() {
+            self.inner.learn_code_word(scheme, text, code);
+        }
+    }
+
+    fn user_code_words(&self, scheme: &str) -> Option<&CodeTable> {
+        self.inner.user_code_words(scheme)
     }
 
     fn learn_english(&mut self, word: &str) {
@@ -160,6 +180,10 @@ impl Learner for MutedLearner {
 
     fn forget_english(&mut self, word: &str) -> bool {
         self.inner.forget_english(word)
+    }
+
+    fn forget_pair(&mut self, previous: &str, word: &str) -> bool {
+        self.inner.forget_pair(previous, word)
     }
 
     // 降权与删词一样是用户明确要求的管理操作，私密中照做

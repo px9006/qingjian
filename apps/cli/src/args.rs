@@ -3,17 +3,12 @@ use std::path::PathBuf;
 use clap::Parser;
 use qingjian_platform::ZhiyiTier;
 
-/// 按优先级挑一个存在的数据文件：`data/generated/` 里打包好的 `.qj`、那里的 TSV、仓库自带的产品数据
-/// （`assets/lexicon/dict.tsv`、`assets/glossary/glossary-*.tsv`、`assets/lexicon/english.tsv`），最后是 `assets/sample/` 的样例。
+/// 按优先级挑一个存在的数据文件：`data/generated/` 里的 `.qj`（dicts-fetch 从词库仓库取的）、那里的 TSV，
+/// 最后是 `assets/sample/` 的样例。
 pub fn default_data_file(name: &str) -> PathBuf {
     let generated = PathBuf::from("data/generated").join(name);
     let packed = generated.with_extension("qj");
-    let shipped = if name.starts_with("glossary-") {
-        PathBuf::from("assets/glossary").join(name)
-    } else {
-        PathBuf::from("assets/lexicon").join(name)
-    };
-    for candidate in [packed, generated, shipped] {
+    for candidate in [packed, generated] {
         if candidate.is_file() {
             return candidate;
         }
@@ -70,13 +65,29 @@ pub struct Args {
     #[arg(long)]
     pub aux_table: Vec<PathBuf>,
 
+    /// 辅码输入模式：trigger（引导键，缺省）或 direct（双拼万象式直接辅码）
+    #[arg(long)]
+    pub aux_mode: Option<String>,
+
+    /// 双拼直接辅码聚拢键（缺省 `/`）
+    #[arg(long)]
+    pub aux_gather_key: Option<char>,
+
     /// 查码：打印这些词在已装码表里的全部码（配 --aux-table 用），逗号分隔或多次给；查完即退出
     #[arg(long, value_delimiter = ',')]
     pub aux_query: Vec<String>,
 
-    /// 英文词表路径（中英混输）。缺省：data/generated/english.tsv 存在就用它，否则不启用
+    /// 英文词表路径（中英混输）。缺省：data/generated/english.qj（或同名 TSV）存在就用它，否则不启用
     #[arg(long)]
     pub english: Option<PathBuf>,
+
+    /// 英文音标表（`english-ipa.qj`，或 `词\t/音标/` 的 TSV）。缺省：data/generated/english-ipa.qj 存在就用它
+    #[arg(long)]
+    pub english_ipa: Option<PathBuf>,
+
+    /// 英文候选与英文译文旁显示音标（配置 `[general] show_english_pronunciation`，缺省关）
+    #[arg(long)]
+    pub show_english_pronunciation: bool,
 
     /// 用户词频文件；给了就在退出时写回，不给则只在本次会话内学习
     #[arg(long)]
@@ -111,6 +122,10 @@ pub struct Args {
     #[arg(long)]
     pub no_spelling_correction: bool,
 
+    /// 打开零声母简写（配置 `[general] zero_initial_abbreviation = true`）：`aquan` 出安全、`e'liao` 出饵料
+    #[arg(long)]
+    pub zero_initial_abbreviation: bool,
+
     /// 中文模式下英文候选（精确词 + 补全）最多几个（配置 `[general] english_max_in_chinese`，缺省 4）
     #[arg(long, default_value_t = qingjian_core::ENGLISH_CANDIDATES_MAX)]
     pub english_max_in_chinese: usize,
@@ -135,6 +150,10 @@ pub struct Args {
     #[arg(long)]
     pub nine_key: bool,
 
+    /// 十四键方案：输入写十四键的码（全键盘两两并键，码是键上第一个字母的大写，`BUGAO` → 你好）；与 `--nine-key` 同给时也按十四键
+    #[arg(long)]
+    pub fourteen_key: bool,
+
     /// 形码：码表 TSV（`词\t编码\t词频`，按 86 五笔记日志、按键规则全关）或方案目录（`scheme.toml` + 码表）。
     /// 给了就开着形码；`--wubi` 是旧写法
     #[arg(long, alias = "wubi", value_name = "码表或方案目录")]
@@ -156,7 +175,7 @@ pub struct Args {
     #[arg(long)]
     pub neural_context: Option<usize>,
 
-    /// 试验：回放时用知意的选词模型重排第一页候选（解压的 safetensors 模型目录）
+    /// 试验：回放时用知意的选词模型重排第一页候选（解压的 safetensors 模型目录）；`--png` 出图时与 macOS 壳一样接到引擎的选词重排上
     #[arg(long)]
     pub zhiyi: Option<PathBuf>,
 
@@ -172,6 +191,10 @@ pub struct Args {
     #[arg(long, default_value_t = 0.0)]
     pub zhiyi_rank_weight: f64,
 
+    /// 知意选词模型（safetensors 目录，与 macOS 壳同一条路）：接到引擎的选词重排与整句字分布上
+    #[arg(long, conflicts_with_all = ["zhiyi", "zhiyi_onnx"])]
+    pub zhiyi_model: Option<PathBuf>,
+
     /// 知意的 ONNX 版（与 Windows Server 同一条路）：模型目录（含 `laya.int8g.onnx`），接到引擎的选词重排上，
     /// 查询后等分数回来再取结果；要配 `--onnx-runtime`
     #[arg(long, requires = "onnx_runtime", conflicts_with = "zhiyi")]
@@ -181,14 +204,9 @@ pub struct Args {
     #[arg(long, requires = "zhiyi_onnx")]
     pub onnx_runtime: Option<PathBuf>,
 
-    /// 词级三元模型（知意输入法的 `zh.ngram`）：选词重排里整段候选的语言模型分改由它给，整句词图里与二元模型插值
+    /// 显式指定词级三元模型（`.qjm` 或裸 `.ngram`，覆盖默认的随包含章·章句）：选词重排与整句词图改由它打分
     #[arg(long)]
     pub ngram: Option<PathBuf>,
-
-    /// 不从 `--ngram` 的词表补词（缺省补：词库没有的词按 `qingjian_dictionary::supplement` 在内存里生成，与 Windows Server 一样），
-    /// 前后对比用
-    #[arg(long, requires = "ngram")]
-    pub no_ngram_words: bool,
 
     /// 知意的档位：saver / balanced / accurate，与配置 `[model] zhiyi_tier` 同义
     #[arg(long, default_value = "balanced", value_parser = parse_zhiyi_tier)]
@@ -202,9 +220,37 @@ pub struct Args {
     #[arg(long)]
     pub typing: bool,
 
-    /// 只显示前 N 个候选
+    /// 只显示前 N 个候选（`--png` 出图时是一页几个）
     #[arg(long, default_value_t = 9)]
     pub limit: usize,
+
+    /// 把每段输入的第一页候选用真实渲染器画成 PNG 存到这个目录，不打印候选
+    #[arg(long)]
+    pub png: Option<PathBuf>,
+
+    /// 出图排布：vertical / horizontal
+    #[arg(long, default_value = "vertical", value_parser = ["vertical", "horizontal"])]
+    pub png_layout: String,
+
+    /// 出图用深色
+    #[arg(long)]
+    pub png_dark: bool,
+
+    /// 出图用的主题：内置主题 id 或主题目录；不给用缺省主题
+    #[arg(long)]
+    pub png_theme: Option<String>,
+
+    /// 出图的点 → 像素倍数
+    #[arg(long, default_value_t = 2.0)]
+    pub png_scale: f32,
+
+    /// 出图不画译词（学习语言选「不显示」时的样子）
+    #[arg(long)]
+    pub png_no_translation: bool,
+
+    /// 出图时光标前的文字（应用里已有的前文），知意等看前文的模型按它挑词
+    #[arg(long)]
+    pub png_context: Option<String>,
 
     /// 回放评测：读输入日志（input-log.jsonl），把每次上屏时的键重新喂给引擎，算首选命中率等指标。只在内存里学习，不写任何文件
     #[arg(long)]

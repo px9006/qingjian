@@ -1,17 +1,22 @@
-use std::ops::Range;
 use std::path::Path;
 
-use qingjian_format::{Container, FormatError, Kind, Metadata, Table, Text, Writer};
+use qingjian_format::{
+    Container, FLAG_KEYS_CANONICAL, FormatError, Kind, Metadata, Table, Text, Writer,
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::error::DictionaryError;
 use crate::matching::Match;
-use crate::pattern::{SyllablePattern, canonical_syllable};
+use crate::pattern::canonical_syllable;
 use crate::tones::{self, SPILLED, Spill, Tones, split_tone};
 
 use self::readings::Readings;
+use self::stats::{STAT_TAG, Stats};
 
+mod export;
+mod lookup;
 mod readings;
+mod stats;
 
 /// 收窄到多小的区间就改成逐键比对。
 const LINEAR_SCAN_LIMIT: usize = 48;
@@ -102,12 +107,87 @@ pub struct Dictionary {
     /// 补充词库（通用大词库）：命中带上 [`Match::secondary`]，排序与整句里低主词库一档。不落盘，由装配方标。
     secondary: bool,
 
-    /// 多音字全部读音的词频之和，加载时从单音节的键算出来，不落盘。
+    /// 只出单字：多音节的键查词时跳过。用户在设置里关掉基础词库时由装配方标，单字仍要靠它出。不落盘。
+    chars_only: bool,
+
+    /// 多音字全部读音的词频之和。`.qj` 里有 `STAT` 分节时直接从里面读，没有（0.4.0 及更早的文件）
+    /// 就从单音节的键算一遍。
     readings: Readings,
+
+    /// 首 1 / 首 2 字节（`'a'..='z'` × (`' '` | `'a'..='z'`)）的键区间索引，查询入口 O(1) 收窄。
+    prefix_buckets: PrefixBuckets,
+}
+
+/// 按首 1 / 首 2 字节预建的键区间表（约 6 KB）：每次查询不必从百万键全局二分起跳。
+#[derive(Debug, Default)]
+struct PrefixBuckets {
+    one: [(u32, u32); 26],
+    two: Vec<(u32, u32)>,
+}
+
+impl PrefixBuckets {
+    fn build(dict: &Dictionary) -> Self {
+        let len = dict.index.len();
+        if len == 0 {
+            return Self::default();
+        }
+        let mut one = [(0u32, 0u32); 26];
+        let mut two = vec![(0u32, 0u32); 26 * 27];
+        for (i, slot) in one.iter_mut().enumerate() {
+            let b0 = b'a' + i as u8;
+            let p1 = [b0];
+            let s1 = std::str::from_utf8(&p1).unwrap();
+            let r1 = dict.prefix_range(s1, 0..len);
+            *slot = (r1.start as u32, r1.end as u32);
+            if r1.is_empty() {
+                continue;
+            }
+            for j in 0..27usize {
+                let b1 = if j == 0 { b' ' } else { b'a' + (j - 1) as u8 };
+                let p2 = [b0, b1];
+                let s2 = std::str::from_utf8(&p2).unwrap();
+                let r2 = dict.prefix_range(s2, r1.clone());
+                two[i * 27 + j] = (r2.start as u32, r2.end as u32);
+            }
+        }
+        Self { one, two }
+    }
+
+    #[inline]
+    pub(super) fn range_for(&self, prefix: &str, full_len: usize) -> std::ops::Range<usize> {
+        if self.two.is_empty() {
+            return 0..full_len;
+        }
+        let bytes = prefix.as_bytes();
+        let Some(&b0) = bytes.first() else {
+            return 0..full_len;
+        };
+        if !b0.is_ascii_lowercase() {
+            return 0..full_len;
+        }
+        let i = (b0 - b'a') as usize;
+        if let Some(&b1) = bytes.get(1) {
+            let j = if b1 == b' ' {
+                Some(0)
+            } else if b1.is_ascii_lowercase() {
+                Some((b1 - b'a') as usize + 1)
+            } else {
+                None
+            };
+            if let Some(j) = j {
+                let (s, e) = self.two[i * 27 + j];
+                return s as usize..e as usize;
+            }
+        }
+        let (s, e) = self.one[i];
+        s as usize..e as usize
+    }
 }
 
 impl Dictionary {
     pub fn parse(source: &str) -> Result<Self, DictionaryError> {
+        // 记事本存的「UTF-8 带 BOM」：`trim` 不去 U+FEFF，第一个词会带着它上屏
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut texts = String::new();
         let mut keys = String::new();
         let mut tones: Vec<u8> = Vec::new();
@@ -173,8 +253,8 @@ impl Dictionary {
                 tones.push(tone);
                 first = false;
             }
-            let actual = keys.len() as u32 - rows.last().unwrap().key_start;
-            rows.last_mut().unwrap().key_len = actual as u16;
+            let last = rows.last_mut().unwrap();
+            last.key_len = (keys.len() as u32 - last.key_start) as u16;
         }
         Ok(Self::assemble(texts, keys, rows, &tones))
     }
@@ -240,7 +320,9 @@ impl Dictionary {
             total_frequency,
             metadata: None,
             secondary: false,
+            chars_only: false,
             readings: Readings::default(),
+            prefix_buckets: PrefixBuckets::default(),
         }
         .with_readings()
     }
@@ -256,6 +338,9 @@ impl Dictionary {
     }
 
     /// 打开 `.qj` 词库：映射四个分节，逐条校验偏移落在 arena 内且在字符边界上（坏文件报错而不是查询时 panic）。
+    ///
+    /// 派生统计（总词频、多音字读音和）与"键是否旧格式"都优先看文件里的记号；老文件没有记号时
+    /// 才按原样扫全库，行为和以前一致。
     pub fn open_qj(path: &Path) -> Result<Self, DictionaryError> {
         let container = Container::open(path, Kind::Dictionary)?;
         let texts = container.text(TEXT_TAG)?;
@@ -267,6 +352,12 @@ impl Dictionary {
             Err(FormatError::MissingSection(_)) => (Table::default(), Text::default()),
             Err(error) => return Err(error.into()),
         };
+        let stats = match container.bytes(STAT_TAG) {
+            Ok(bytes) => Some(Stats::decode(bytes)?),
+            Err(FormatError::MissingSection(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let canonical_keys = container.flags() & FLAG_KEYS_CANONICAL != 0;
         let mut previous = None;
         for spill in spills.iter() {
             let start = spill.start as usize;
@@ -278,40 +369,15 @@ impl Dictionary {
             }
             previous = Some(spill.slot);
         }
-        let mut total_frequency = 0u64;
-        for slot in slots.iter() {
-            let start = slot.text_start as usize;
-            if texts
-                .get(start..start + usize::from(slot.text_len))
-                .is_none()
-            {
-                return Err(DictionaryError::Corrupt(
-                    "slot points outside the text arena",
-                ));
-            }
-            total_frequency += u64::from(slot.frequency);
-        }
-        for entry in index.iter() {
-            let start = entry.key_start as usize;
-            if keys
-                .get(start..start + usize::from(entry.key_len))
-                .is_none()
-            {
-                return Err(DictionaryError::Corrupt("key points outside the key arena"));
-            }
-            let first = entry.first_slot as usize;
-            if first + entry.slot_count as usize > slots.len() {
-                return Err(DictionaryError::Corrupt(
-                    "key points outside the slot table",
-                ));
-            }
-        }
-        let has_legacy_keys = index.iter().any(|entry| {
-            let start = entry.key_start as usize;
-            keys[start..start + usize::from(entry.key_len)]
-                .split(' ')
-                .any(|syllable| canonical_syllable(syllable) != syllable)
-        });
+        let mut total_frequency = stats.as_ref().map_or(0, |stats| stats.total_frequency);
+        total_frequency += validate_tables(&texts, &slots, &keys, &index, stats.is_none())?;
+        let has_legacy_keys = !canonical_keys
+            && index.iter().any(|entry| {
+                let start = entry.key_start as usize;
+                keys[start..start + usize::from(entry.key_len)]
+                    .split(' ')
+                    .any(|syllable| canonical_syllable(syllable) != syllable)
+            });
         if has_legacy_keys {
             let metadata = container.metadata().clone();
             let mut owned_keys = String::with_capacity(keys.len());
@@ -360,7 +426,7 @@ impl Dictionary {
             name = %container.metadata().name,
             "词库已映射"
         );
-        Ok(Self {
+        let mut dictionary = Self {
             texts,
             keys,
             index,
@@ -370,14 +436,32 @@ impl Dictionary {
             total_frequency,
             metadata: Some(container.metadata().clone()),
             secondary: false,
+            chars_only: false,
             readings: Readings::default(),
-        }
-        .with_readings())
+            prefix_buckets: PrefixBuckets::default(),
+        };
+        dictionary.readings = match stats {
+            Some(stats) => stats.readings,
+            None => Readings::build(&dictionary),
+        };
+        dictionary.prefix_buckets = PrefixBuckets::build(&dictionary);
+        Ok(dictionary)
     }
 
     fn with_readings(mut self) -> Self {
         self.readings = Readings::build(&self);
+        self.prefix_buckets = PrefixBuckets::build(&self);
         self
+    }
+
+    /// 键里有没有旧式写法（`lue`/`nue` 这类没归一到 `lve`/`nve` 的拼音）。写库时据此决定要不要打「键已规范化」标志。
+    fn has_legacy_keys(&self) -> bool {
+        self.index.iter().any(|entry| {
+            let start = entry.key_start as usize;
+            self.keys[start..start + usize::from(entry.key_len)]
+                .split(' ')
+                .any(|syllable| canonical_syllable(syllable) != syllable)
+        })
     }
 
     /// 写成 `.qj`：内存里的四段原样落盘。`metadata.entries` 会填成词条数。
@@ -386,11 +470,23 @@ impl Dictionary {
             entries: self.slots.len() as u64,
             ..metadata.clone()
         };
+        // 手工拼出来的词库可能还没算过读音和；落盘的值必须和"打开时自己算"的结果一致。
+        let computed;
+        let readings = if self.readings.is_empty() && !self.index.is_empty() {
+            computed = Readings::build(self);
+            &computed
+        } else {
+            &self.readings
+        };
         let mut writer = Writer::new(Kind::Dictionary, &metadata)?
             .section(TEXT_TAG, self.texts.as_bytes())
             .section(KEYS_TAG, self.keys.as_bytes())
             .section(INDEX_TAG, self.index.as_bytes())
-            .section(SLOTS_TAG, self.slots.as_bytes());
+            .section(SLOTS_TAG, self.slots.as_bytes())
+            .section(STAT_TAG, &Stats::encode(self.total_frequency, readings));
+        if !self.has_legacy_keys() {
+            writer = writer.flag(FLAG_KEYS_CANONICAL);
+        }
         if !self.spills.is_empty() {
             writer = writer
                 .section(SPILL_TAG, self.spills.as_bytes())
@@ -407,6 +503,15 @@ impl Dictionary {
 
     pub fn is_secondary(&self) -> bool {
         self.secondary
+    }
+
+    /// 只出单字，见 `chars_only` 字段。
+    pub fn set_chars_only(&mut self, chars_only: bool) {
+        self.chars_only = chars_only;
+    }
+
+    pub fn is_chars_only(&self) -> bool {
+        self.chars_only
     }
 
     /// `.qj` 里的来历；TSV 解析的返回 `None`。
@@ -448,238 +553,12 @@ impl Dictionary {
         })
     }
 
-    /// 只查音节数与模式长度**恰好相等**的词：整句转换的词图每个格子只要正好覆盖这几个音节的词，
-    /// 输入前缀出候选也只要这种。与 [`Self::lookup_pattern`] 同一套收窄，只是最后一级不收更长的词、
-    /// 简拼位置只看每个音节块的第一条键，代价与匹配到的音节组合数成正比。
-    pub fn lookup_exact(&self, pattern: &[SyllablePattern<'_>]) -> Vec<Match<'_>> {
-        let positions: Vec<&[SyllablePattern<'_>]> =
-            pattern.iter().map(std::slice::from_ref).collect();
-        self.lookup_positions(&positions, true)
-    }
-
-    /// 按音节序列查词。
-    ///
-    /// - 完整音节：命中音节序列相同的词，以及以该序列为前缀的更长词。
-    /// - `last_is_partial` 为真时，最后一个音节按前缀匹配（如 `kai f` 命中 `kai fa`、`kai fang`）。
-    pub fn lookup(&self, syllables: &[&str], last_is_partial: bool) -> Vec<Match<'_>> {
-        let count = syllables.len();
-        let pattern: Vec<SyllablePattern<'_>> = syllables
-            .iter()
-            .enumerate()
-            .map(|(i, s)| SyllablePattern {
-                text: s,
-                complete: !(last_is_partial && i + 1 == count),
-            })
-            .collect();
-        self.lookup_pattern(&pattern)
-    }
-
-    /// 按模式查词：每个位置可以是完整音节，也可以是前缀 / 声母（简拼）。
-    /// 命中音节数 ≥ 模式长度、逐位满足模式的词。
-    pub fn lookup_pattern(&self, pattern: &[SyllablePattern<'_>]) -> Vec<Match<'_>> {
-        let positions: Vec<&[SyllablePattern<'_>]> =
-            pattern.iter().map(std::slice::from_ref).collect();
-        self.lookup_positions(&positions, false)
-    }
-
-    /// 每个位置给多种写法（模糊音：`zi` 也接受 `zhi`），命中音节数 ≥ 位置数、逐位满足其中一种写法的词。
-    ///
-    /// 同一位置的写法之间不能互相覆盖（前缀 `z` 已包含前缀 `zh`，两者不要同时给；同一写法不要重复），
-    /// 否则命中会重复出现。调用方按这个契约生成写法，这里不去重。
-    pub fn lookup_pattern_alt<'p>(
-        &self,
-        positions: &[impl AsRef<[SyllablePattern<'p>]>],
-    ) -> Vec<Match<'_>> {
-        self.lookup_positions(positions, false)
-    }
-
-    /// [`Self::lookup_exact`] 的多写法版。
-    pub fn lookup_exact_alt<'p>(
-        &self,
-        positions: &[impl AsRef<[SyllablePattern<'p>]>],
-    ) -> Vec<Match<'_>> {
-        self.lookup_positions(positions, true)
-    }
-
-    /// 键按字节序排好，所以「以某段前缀开头的键」总是一段连续区间：逐个音节位置用二分收窄区间，
-    /// 完整音节直接定位到 `前缀 + 音节 + 空格`，简拼位置按区间里出现的不同音节跳着扫（每个音节只看一条键就能算出它的子区间）。
-    /// 代价只和匹配到的音节组合数成正比，与首音节下有多少键无关；一个位置的多种写法逐个走，代价相加而不相乘。
-    fn lookup_positions<'p>(
-        &self,
-        positions: &[impl AsRef<[SyllablePattern<'p>]>],
-        exact_only: bool,
-    ) -> Vec<Match<'_>> {
-        let mut matches = Vec::new();
-        if positions.is_empty() || positions.iter().any(|p| p.as_ref().is_empty()) {
-            return matches;
-        }
-        let mut prefix = String::with_capacity(positions.len() * 6);
-        self.narrow(
-            positions,
-            0,
-            &mut prefix,
-            0..self.index.len(),
-            exact_only,
-            &mut matches,
-        );
-        matches
-    }
-
-    /// 在 `range`（其中的键都以 `prefix` 开头，`prefix` 为空或以空格结尾）里按 `positions[depth..]` 继续收窄。
-    /// `exact_only` 为真时只收音节数正好等于位置数的词。
-    fn narrow<'a, 'p>(
-        &'a self,
-        positions: &[impl AsRef<[SyllablePattern<'p>]>],
-        depth: usize,
-        prefix: &mut String,
-        range: Range<usize>,
-        exact_only: bool,
-        out: &mut Vec<Match<'a>>,
-    ) {
-        let last = depth + 1 == positions.len();
-        let base_len = prefix.len();
-        for current in positions[depth].as_ref() {
-            prefix.truncate(base_len);
-            prefix.push_str(canonical_syllable(current.text));
-            let sub = self.prefix_range(prefix, range.clone());
-            if sub.is_empty() {
-                continue;
-            }
-            // 区间已经很小：直接逐键比对剩下的模式，比继续二分 + 递归便宜（全简拼时小块极多）。
-            // 当前位置只按这一种写法比（`an` 的区间里也有 `ang…`，那些留给 `ang` 那一轮，否则重复）
-            if sub.len() <= LINEAR_SCAN_LIMIT {
-                self.scan_range(
-                    current,
-                    &positions[depth + 1..],
-                    base_len,
-                    sub,
-                    exact_only,
-                    out,
-                );
-                continue;
-            }
-            match (current.complete, last) {
-                // 完整且是最后一个：正好这个键的词精确命中，`键 + 空格` 开头的更长词也收
-                (true, true) => {
-                    if let Some(entry) = self.index[sub.clone()]
-                        .first()
-                        .filter(|entry| self.key(entry).len() == prefix.len())
-                    {
-                        self.push_matches(entry, true, out);
-                    }
-                    if !exact_only {
-                        prefix.push(' ');
-                        for entry in &self.index[self.prefix_range(prefix, sub)] {
-                            self.push_matches(entry, false, out);
-                        }
-                    }
-                }
-                (true, false) => {
-                    prefix.push(' ');
-                    let deeper = self.prefix_range(prefix, sub);
-                    self.narrow(positions, depth + 1, prefix, deeper, exact_only, out);
-                }
-                // 前缀且是最后一个、全都要：区间里全是命中，音节数正好等于位置数的才精确
-                (false, true) if !exact_only => {
-                    for entry in &self.index[sub] {
-                        let exact = !self.key(entry)[base_len..].contains(' ');
-                        self.push_matches(entry, exact, out);
-                    }
-                }
-                // 前缀且后面还有（或只要精确的）：按区间里实际出现的音节逐块进入，
-                // 每块第一条键若正好到此为止就是该音节的精确词
-                _ => {
-                    let mut position = sub.start;
-                    while position < sub.end {
-                        let key = self.key(&self.index[position]);
-                        let syllable = key[base_len..].split(' ').next().unwrap_or_default();
-                        prefix.truncate(base_len);
-                        prefix.push_str(syllable);
-                        if last {
-                            if key.len() == prefix.len() {
-                                self.push_matches(&self.index[position], true, out);
-                            }
-                            prefix.push(' ');
-                            position = self
-                                .prefix_range(prefix, position..sub.end)
-                                .end
-                                .max(position + 1);
-                            continue;
-                        }
-                        prefix.push(' ');
-                        // 这个音节名下的键：先是可能存在的「正好到此为止」的键，然后是 `音节 + 空格` 开头的一段
-                        let block = self.prefix_range(prefix, position..sub.end);
-                        self.narrow(positions, depth + 1, prefix, block.clone(), exact_only, out);
-                        position = block.end.max(position + 1);
-                    }
-                }
-            }
-        }
-        prefix.truncate(base_len);
-    }
-
-    /// 逐键比对：`range` 里每个键从字节偏移 `offset` 起，第一个音节满足 `first`、后面依次满足 `rest` 之一写法的才收。
-    fn scan_range<'a, 'p>(
-        &'a self,
-        first: &SyllablePattern<'p>,
-        rest: &[impl AsRef<[SyllablePattern<'p>]>],
-        offset: usize,
-        range: Range<usize>,
-        exact_only: bool,
-        out: &mut Vec<Match<'a>>,
-    ) {
-        for entry in &self.index[range] {
-            let mut syllables = self.key(entry)[offset..].split(' ');
-            let accepted = syllables.next().is_some_and(|s| first.accepts(s))
-                && rest.iter().all(|position| {
-                    syllables
-                        .next()
-                        .is_some_and(|s| position.as_ref().iter().any(|p| p.accepts(s)))
-                });
-            if accepted {
-                let exact = syllables.next().is_none();
-                if exact || !exact_only {
-                    self.push_matches(entry, exact, out);
-                }
-            }
-        }
-    }
-
-    /// `range` 里以 `prefix` 开头的键所在的子区间（可能为空）。
-    fn prefix_range(&self, prefix: &str, range: Range<usize>) -> Range<usize> {
-        let entries = &self.index[range.clone()];
-        let start = range.start + entries.partition_point(|entry| self.key(entry) < prefix);
-        let end = start
-            + self.index[start..range.end]
-                .partition_point(|entry| self.key(entry).starts_with(prefix));
-        start..end
-    }
-
     fn key(&self, entry: &KeyIndex) -> &str {
         &self.keys[entry.key_start as usize..entry.key_start as usize + entry.key_len as usize]
     }
 
     fn text(&self, slot: &Slot) -> &str {
         &self.texts[slot.text_start as usize..slot.text_start as usize + slot.text_len as usize]
-    }
-
-    /// 把一个键下的全部词目追加为命中。
-    fn push_matches<'a>(&'a self, entry: &KeyIndex, exact: bool, out: &mut Vec<Match<'a>>) {
-        let key = self.key(entry);
-        let range =
-            entry.first_slot as usize..entry.first_slot as usize + entry.slot_count as usize;
-        for position in range {
-            let slot = &self.slots[position];
-            out.push(Match {
-                text: self.text(slot),
-                pinyin: key,
-                frequency: slot.frequency,
-                reading_total: self.reading_total(key, self.text(slot)),
-                tones: self.tones(position, slot),
-                secondary: self.secondary,
-                exact,
-            });
-        }
     }
 
     /// 单音节的键才可能是多音字，多音节的不查表（单字母简拼一查几万条）。
@@ -694,25 +573,97 @@ impl Dictionary {
     fn tones(&self, position: usize, slot: &Slot) -> Tones<'_> {
         slot_tones(&self.spills, &self.spilled, position, slot)
     }
+}
 
-    /// 线性扫描版，只做测试基准：与 [`Self::lookup_pattern_alt`] 结果必须一致。
-    #[cfg(test)]
-    fn lookup_scan<'p>(&self, positions: &[Vec<SyllablePattern<'p>>]) -> Vec<Match<'_>> {
-        let mut matches = Vec::new();
-        for entry in self.index.iter() {
-            let mut syllables = self.key(entry).split(' ');
-            let accepted = positions.iter().all(|position| {
-                syllables
-                    .next()
-                    .is_some_and(|s| position.iter().any(|p| p.accepts(s)))
-            });
-            if accepted {
-                let exact = syllables.next().is_none();
-                self.push_matches(entry, exact, &mut matches);
-            }
-        }
-        matches
+/// 两张表条目数之和超过这个值才并行校验：小词库开线程比省下的还贵。
+const PARALLEL_VALIDATE_MIN_ENTRIES: usize = 200_000;
+
+/// 校验词目与键索引的偏移都落在各自的 arena / 表内，返回需要累加的总词频。
+///
+/// 两件事互不依赖，而冷启动的瓶颈是缺页不是比较：两个线程同时触碰两段映射，
+/// 能把磁盘等待叠起来。条目少时仍走串行，开线程不值这个钱。
+fn validate_tables(
+    texts: &Text,
+    slots: &Table<Slot>,
+    keys: &Text,
+    index: &Table<KeyIndex>,
+    sum_frequency: bool,
+) -> Result<u64, DictionaryError> {
+    let slots_len = slots.len();
+    if slots_len + index.len() < PARALLEL_VALIDATE_MIN_ENTRIES {
+        let total = validate_slots(texts, slots, sum_frequency)?;
+        validate_index(keys, index, slots_len)?;
+        return Ok(total);
     }
+    let (slots_head, slots_tail) = slots.split_at(slots_len / 2);
+    let (index_head, index_tail) = index.split_at(index.len() / 2);
+    std::thread::scope(|scope| {
+        let tail_slots = scope.spawn(|| validate_slots(texts, slots_tail, sum_frequency));
+        let head_index = scope.spawn(|| validate_index(keys, index_head, slots_len));
+        let tail_index = scope.spawn(|| validate_index(keys, index_tail, slots_len));
+        // 报错优先级与串行一致：先 slot（且靠前的分片先报），再 index。
+        let head_total = validate_slots(texts, slots_head, sum_frequency)?;
+        let tail_total = joined(tail_slots)?;
+        joined(head_index)?;
+        joined(tail_index)?;
+        Ok(head_total + tail_total)
+    })
+}
+
+/// 等一个 scoped 线程；它 panic 就把原样的栈抛回调用方，不吞。
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// 每个词目的文本区间必须落在 `TEXT` 里。`sum_frequency` 只有老词库（没有 `STAT`）才需要。
+fn validate_slots(
+    texts: &Text,
+    slots: &[Slot],
+    sum_frequency: bool,
+) -> Result<u64, DictionaryError> {
+    let mut total = 0;
+    for slot in slots {
+        let start = slot.text_start as usize;
+        if texts
+            .get(start..start + usize::from(slot.text_len))
+            .is_none()
+        {
+            return Err(DictionaryError::Corrupt(
+                "slot points outside the text arena",
+            ));
+        }
+        if sum_frequency {
+            total += u64::from(slot.frequency);
+        }
+    }
+    Ok(total)
+}
+
+/// 每个键的文本区间落在 `KEYS` 里、词目范围落在 `SLOT` 里。
+fn validate_index(
+    keys: &Text,
+    index: &[KeyIndex],
+    slots_len: usize,
+) -> Result<(), DictionaryError> {
+    for entry in index {
+        let start = entry.key_start as usize;
+        if keys
+            .get(start..start + usize::from(entry.key_len))
+            .is_none()
+        {
+            return Err(DictionaryError::Corrupt("key points outside the key arena"));
+        }
+        let first = entry.first_slot as usize;
+        if first + entry.slot_count as usize > slots_len {
+            return Err(DictionaryError::Corrupt(
+                "key points outside the slot table",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 第 `position` 条词目的声调：压在词目里的直接解开，溢出的到溢出表里二分找。

@@ -36,7 +36,8 @@ fn english_candidate_limits_are_sanitized() {
 #[test]
 fn page_size_and_keys_are_sanitized() {
     let mut general = GeneralConfig::default();
-    assert_eq!(general.page_size(), 9);
+    // 缺省 9（`DEFAULT_PAGE_SIZE`）：上限 10 是给愿意自己去设置里调的人
+    assert_eq!(general.page_size(), DEFAULT_PAGE_SIZE);
     assert_eq!(general.page_keys(), ('[', ']'));
     general.page_size = 0;
     general.page_keys = ",.".to_owned();
@@ -44,10 +45,17 @@ fn page_size_and_keys_are_sanitized() {
     assert_eq!(general.page_keys(), (',', '.'));
     general.page_size = 42;
     general.page_keys = "ab".to_owned();
-    assert_eq!(general.page_size(), 9);
+    assert_eq!(general.page_size(), MAX_PAGE_SIZE);
     assert_eq!(general.page_keys(), ('[', ']'));
     general.page_keys = ",,".to_owned();
     assert_eq!(general.page_keys(), ('[', ']'));
+}
+
+/// 角标与数字键一致：第 1–9 格写 1–9，第 10 格写 `0`。
+#[test]
+fn tenth_slot_is_labelled_zero() {
+    let labels: Vec<String> = (0..MAX_PAGE_SIZE).map(slot_label).collect();
+    assert_eq!(labels, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]);
 }
 
 /// 组句中标点先上屏候选缺省关（`[general] punct_commits`），保持标点进英文直输段的老行为。
@@ -56,6 +64,16 @@ fn punct_commits_defaults_off() {
     assert!(!GeneralConfig::default().punct_commits);
     let general: GeneralConfig = toml::from_str("punct_commits = true\n").unwrap();
     assert!(general.punct_commits);
+}
+
+#[test]
+fn double_shift_third_input_defaults_off() {
+    assert_eq!(
+        GeneralConfig::default().double_shift_input,
+        ThirdInputMethod::Off
+    );
+    let general: GeneralConfig = toml::from_str("double_shift_input = \"vietnamese\"\n").unwrap();
+    assert_eq!(general.double_shift_input, ThirdInputMethod::Vietnamese);
 }
 
 #[test]
@@ -69,6 +87,14 @@ fn aux_code_key_falls_back_to_the_default() {
         general.aux_code_key = bad.to_owned();
         assert_eq!(general.aux_code_key(), ';', "{bad}");
     }
+}
+
+/// 辅码态加权（码段只调顺序、不筛候选）缺省关：老配置文件不写这一项时，码段仍然是过滤器。
+#[test]
+fn aux_code_weighting_defaults_off() {
+    assert!(!GeneralConfig::default().aux_code_weighting);
+    let general: GeneralConfig = toml::from_str("aux_code_weighting = true\n").unwrap();
+    assert!(general.aux_code_weighting);
 }
 
 /// 码删空保持辅码态的开关缺省开（`[general] aux_code_keep_empty`）。

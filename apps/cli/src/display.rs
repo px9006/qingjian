@@ -118,8 +118,10 @@ pub fn show_typing(engine: &mut Engine, input: &str) {
     {
         let prefix = &input[..index];
         engine.set_input(prefix);
+        let key_started = Instant::now();
         let mut query = match engine.query() {
-            Ok(query) => query,
+            // 与 show / --eval-text 同口径：等异步选词或异步神经重排返回后再计时，避免漏算后台推理耗时
+            Ok(query) => crate::rescoring::settled(engine, query),
             Err(error) => {
                 println!("  {prefix:<16} {error}");
                 continue;
@@ -127,7 +129,11 @@ pub fn show_typing(engine: &mut Engine, input: &str) {
         };
         let report = engine.annotate(&mut query.candidates);
         let t = query.timings;
-        let total = t.total() + report.elapsed;
+        let total = key_started.elapsed();
+        let rank_total = total
+            .saturating_sub(t.parse)
+            .saturating_sub(t.lookup)
+            .saturating_sub(report.elapsed);
         worst = worst.max(total);
         sum += total;
         keys += 1;
@@ -141,7 +147,7 @@ pub fn show_typing(engine: &mut Engine, input: &str) {
             "  {prefix:<16} {:>9} {:>9} {:>9} {:>9} {:>9}  {first}",
             fmt_duration(t.parse),
             fmt_duration(t.lookup),
-            fmt_duration(t.rank),
+            fmt_duration(rank_total),
             fmt_duration(report.elapsed),
             fmt_duration(total),
         );
@@ -186,12 +192,15 @@ pub fn show_prediction(engine: &mut Engine, candidates: &[Candidate]) {
 }
 
 /// 候选词左对齐，右侧是「词性 译文」，多条释义用 · 分隔。
+///
+/// 音标排在**最后**（`cargo [en] n. 货物 /ˈkɑrˌɡoʊ/`）：它是辅助信息，铺在译文后面读起来
+/// 与候选窗一致（候选窗里音标也跟在译词后面）。译文缺席时它紧跟候选词。
 fn format_candidate(candidate: &Candidate, width: usize) -> String {
     let padding = " ".repeat(width.saturating_sub(display_width(&candidate.text)) + 2);
     let reading = candidate
         .reading
         .as_ref()
-        .map(|r| format!("{r} "))
+        .map(|r| format!(" {r}"))
         .unwrap_or_default();
     let annotation = candidate
         .translation
@@ -201,7 +210,7 @@ fn format_candidate(candidate: &Candidate, width: usize) -> String {
                 .iter()
                 .map(|s| {
                     // 日文译词按汉字段注平假名：開発(かいはつ)する
-                    let text: String = s
+                    let mut text: String = s
                         .furigana()
                         .iter()
                         .map(|segment| match &segment.reading {
@@ -209,6 +218,10 @@ fn format_candidate(candidate: &Candidate, width: usize) -> String {
                             None => segment.text.clone(),
                         })
                         .collect();
+                    // 英文音标跟在译词后面、不加括号：hello /həˈloʊ/
+                    if let Some(pronunciation) = &s.pronunciation {
+                        text.push_str(&format!(" {pronunciation}"));
+                    }
                     match s.part_of_speech {
                         Some(pos) => format!("{pos} {text}"),
                         None => text,
@@ -237,7 +250,7 @@ fn format_candidate(candidate: &Candidate, width: usize) -> String {
         | qingjian_core::CandidateKind::Symbol => "",
     };
     format!(
-        "{}{padding}{marker}{reading}{aux}{annotation}",
+        "{}{padding}{marker}{aux}{annotation}{reading}",
         candidate.text
     )
     .trim_end()

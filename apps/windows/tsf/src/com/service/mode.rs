@@ -1,7 +1,8 @@
 //! 中 / 英模式：全局一份，存在 Server 那边，所有应用共用。
 //! 用户在这里切了就报给 Server（[`TextService_Impl::set_english_mode`]）；激活、得到焦点和每隔几拍的轮询
 //! 向 Server 取当前模式跟上（[`TextService_Impl::sync_mode_from_server`]）。切模式先把组着的内容落定；
-//! 指示器走语言栏按钮 + 转换模式 compartment；用户点任务栏中 / 英由 compartment 回调反向同步。
+//! 指示器走语言栏按钮 + 转换模式 compartment；用户点任务栏中 / 英走按钮的点击，转换模式被别人改了由
+//! compartment 回调反向同步（只认前台线程）。
 //! 切换键与内置英文模式开关由 Server 经协议下发（[`TextService_Impl::apply_input_settings`]），DLL 不读配置文件。
 
 use std::time::Instant;
@@ -17,8 +18,8 @@ use crate::com::key::preserved;
 use crate::com::log::log;
 use crate::com::mode::{self, ModeButton, sink};
 
-/// 激活后多久内忽略系统写回的转换模式：msctf 在 TIP 激活后约 200–300 ms 会把 profile 存的
-/// 转换模式写回 compartment，不忽略的话它会被当成用户点了任务栏、改掉全局模式。
+/// 激活后、得到焦点后多久内忽略系统写回的转换模式：msctf 在 TIP 激活后约 200–300 ms 会把 profile 存的
+/// 转换模式写回 compartment，应用刚拿到焦点时也可能写回；不忽略的话它会被当成用户操作、改掉全局模式。
 pub(super) const CONVERSION_RESTORE_GUARD: std::time::Duration =
     std::time::Duration::from_millis(1200);
 
@@ -29,7 +30,14 @@ impl TextService_Impl {
     /// 自己按开关登记，这里只管激活之后的变化），设置窗口改完不用切走再切回输入法。
     pub(super) fn apply_mode_settings(&self, english_mode: bool, switch_keys: SwitchKeys) {
         let was_enabled = self.mode_state.enabled();
-        self.mode_state.set_settings(english_mode, switch_keys);
+        let third = self
+            .input_settings
+            .get()
+            .map_or(qingjian_platform::ThirdInputMethod::Off, |input| {
+                input.double_shift_input
+            });
+        self.mode_state
+            .set_settings(english_mode, switch_keys, third);
         // 关掉内置英文模式时立刻回中文，别停在一个再也切不回去的英文状态（Server 那份也跟着回中文）。
         if !english_mode && self.mode_state.english() {
             self.mode_state.set_english(false);
@@ -57,6 +65,23 @@ impl TextService_Impl {
     /// 应用 Server 下发的按键行为设置：`OpenSession` 的回包给一次，之后每一拍 `SyncMode` 也都带着。
     /// 值没变就什么都不做，所以设置窗口改完在下一拍（约 320 ms）生效，不用切走再切回输入法。
     pub(super) fn apply_input_settings(&self, input: InputSettings) {
+        // DLL 排查日志开关跟随 Server 的 `[general] log_level = "debug"`，缺省关闭不落盘。
+        crate::com::log::set_enabled(input.tsf_log);
+        // 候选窗画法（字号 / 字重 / 倒排）也只有 Server 知道；系统界面宿主里那扇窗按它重建字体。
+        self.shared
+            .set_candidate_style(crate::com::candidates::Style::from_settings(&input));
+        // 若常驻保留键即将变化，先撤掉组句期动态保留键，避免改绑到同一纯 Ctrl+字母组合时冲突。
+        let pronounce = input.pronounce.filter(|combo| combo.modifiers.option);
+        let always_on_changing = self.punctuation_combo.get() != input.toggle_punctuation
+            || self.traditional_combo.get() != input.toggle_traditional
+            || self.predict_combo.get() != input.predict
+            || self.pronounce_combo.get() != pronounce;
+        if always_on_changing
+            && let Some(thread_mgr) = self.thread_mgr.borrow().clone()
+            && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
+        {
+            self.drop_composing_preserved_keys(&keystroke);
+        }
         // 获焦可能早于 Activate；与标点键一样，只有登记成功才记住组合，下一拍可补登记。
         self.sync_punctuation_key(input.toggle_punctuation);
         self.sync_traditional_key(input.toggle_traditional);
@@ -83,7 +108,38 @@ impl TextService_Impl {
                 }
             }
         }
+        // 带 Alt 的组合不会进入普通击键 sink，必须登记成保留键；命中后仍只在组句时接管。
+        if self.pronounce_combo.get() != pronounce
+            && let Some(thread_mgr) = self.thread_mgr.borrow().clone()
+            && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
+        {
+            if let Some(combo) = self.pronounce_combo.take() {
+                preserved::unregister(&keystroke, &preserved::GUID_PRONOUNCE, combo);
+            }
+            if let Some(combo) = pronounce {
+                match preserved::register(
+                    &keystroke,
+                    self.client_id.get(),
+                    &preserved::GUID_PRONOUNCE,
+                    combo,
+                    "朗读当前候选（青简）",
+                ) {
+                    Ok(()) => {
+                        self.pronounce_combo.set(Some(combo));
+                        log(&format!("pronounce preserved key registered: {combo}"));
+                    }
+                    Err(error) => {
+                        log(&format!(
+                            "pronounce preserved key registration failed: {error}"
+                        ));
+                    }
+                }
+            }
+        }
         if self.input_settings.replace(Some(input)) == Some(input) {
+            if always_on_changing {
+                self.sync_composing_preserved_keys();
+            }
             return;
         }
         log(&format!(
@@ -94,6 +150,7 @@ impl TextService_Impl {
             input.english_candidates
         ));
         self.apply_mode_settings(input.english_mode, input.switch_mode);
+        self.sync_composing_preserved_keys();
     }
 
     /// 简繁组合由 Server 下发，热加载后撤旧键、登记新键。
@@ -162,8 +219,14 @@ impl TextService_Impl {
     }
 
     /// 跟上 Server 的全局模式（别的应用切过、点了悬浮状态条）：改状态、刷指示器，不再回报。
-    pub(super) fn adopt_mode(&self, english: bool) {
-        if english != self.mode_state.english() && self.switch_mode(english) {
+    pub(super) fn adopt_mode(&self, english: bool, vietnamese: Option<bool>) {
+        let vietnamese = vietnamese.unwrap_or_else(|| self.mode_state.vietnamese());
+        if (english != self.mode_state.english() || vietnamese != self.mode_state.vietnamese())
+            && self.switch_mode(english)
+        {
+            if vietnamese && self.mode_state.third_enabled() {
+                self.mode_state.set_vietnamese(true);
+            }
             self.refresh_mode_indicator();
         }
     }
@@ -180,7 +243,7 @@ impl TextService_Impl {
                 self.apply_input_settings(reply.input);
                 self.apply_indicator_state(reply.indicator);
                 if let Some(english) = reply.english {
-                    self.adopt_mode(english);
+                    self.adopt_mode(english, reply.vietnamese);
                 }
             }
             Some(Err(error)) => {
@@ -252,6 +315,14 @@ impl TextService_Impl {
             return;
         }
         self.shared.set_foreground(foreground);
+        if !foreground {
+            self.shared.clear_injected_shift();
+            self.shared.set_private(false);
+        }
+        if foreground {
+            self.conversion_guard_until
+                .set(Some(Instant::now() + CONVERSION_RESTORE_GUARD));
+        }
         // AdviseKeyEventSink 会在 Activate 尚未准备好 thread_mgr 时同步获焦；连接由 Activate 随后补上。
         if foreground && self.thread_mgr.borrow().is_some() {
             self.ensure_connected();
@@ -262,8 +333,9 @@ impl TextService_Impl {
     /// 把用户切出的模式报给 Server，成为全局模式。
     pub(super) fn report_mode(&self) {
         let english = self.mode_state.english();
+        let vietnamese = self.mode_state.vietnamese();
         if let Some(client) = self.engine.borrow_mut().as_mut()
-            && let Err(error) = client.mode_changed(english)
+            && let Err(error) = client.mode_changed(english, vietnamese)
         {
             log(&format!("上报中英模式失败: {error}"));
         }
@@ -281,14 +353,17 @@ impl TextService_Impl {
         sink::unadvise(std::mem::take(&mut *self.mode_sinks.borrow_mut()));
     }
 
-    /// 用户在任务栏点了中 / 英：读回 `NATIVE` 位，与当前不同才跟着切（相同是自己那次写触发的，防回环）。
+    /// 转换模式 compartment 被系统或别的程序改了：读回 `NATIVE` 位，与当前不同才跟着切
+    /// （相同是自己那次写触发的，防回环）。
     ///
-    /// 激活后的最初一瞬不算：那时 msctf 在把 profile 存的转换模式写回来，不是用户操作。
+    /// 模式是全局的，只认前台线程的改动：后台进程（浏览器预启动的进程、刚起还没出窗口的应用）收到的写入
+    /// 不是用户操作，跟了就会把所有应用一起切成英文。激活后、得到焦点后的最初一瞬也不算，
+    /// 那是 msctf 在把 profile 存的转换模式写回来。
     pub(super) fn sync_from_conversion_mode(&self) {
         if let Some(until) = self.conversion_guard_until.get()
             && Instant::now() < until
         {
-            log("激活后忽略一次系统写回的转换模式（msctf 的 profile 恢复，不是用户操作）");
+            log("ignored conversion mode restored by msctf right after activation or focus");
             return;
         }
         let Some(thread_mgr) = self.thread_mgr.borrow().clone() else {
@@ -298,12 +373,19 @@ impl TextService_Impl {
             return;
         };
         let english = mode::is_english(&compartment);
-        if english != self.mode_state.english() {
-            log(&format!(
-                "转换模式变了（任务栏 / 系统快捷键），english={english}"
-            ));
-            self.follow_system_mode(english);
+        if english == self.mode_state.english() {
+            return;
         }
+        if !self.shared.foreground() {
+            log(&format!(
+                "ignored conversion mode change in a background thread, english={english}"
+            ));
+            return;
+        }
+        log(&format!(
+            "following conversion mode change in the foreground thread, english={english}"
+        ));
+        self.follow_system_mode(english);
     }
 
     /// 系统的「输入法/非输入法切换」（缺省 Ctrl + Space）翻了输入法开关：关 = 英文、开 = 中文，与微软拼音一致。

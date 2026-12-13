@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod head;
+mod pronunciation;
 mod tail;
 
 #[test]
@@ -42,7 +44,7 @@ fn usage_meter_counts_hanzi_words_and_english_words_per_commit() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let mut engine = engine().with_usage_meter(Box::new(MemoryMeter(recorded.clone())));
     engine.set_input("kaifx");
-    engine.backspace();
+    engine.backspace(false);
     engine.push('a');
     let kaifa = engine.query().unwrap().candidates.items[0].clone();
     assert_eq!(kaifa.text, "开发");
@@ -364,6 +366,43 @@ fn english_min_position_keeps_chinese_candidates_above() {
 }
 
 #[test]
+fn english_min_position_holds_after_first_page_single_char_shift() {
+    // 8 个双字词 + 1 个单字 + 3 个英文补全：单字首页保底会把前排词挪走，
+    // 设定从第 7 位排时，英文块仍须精准落在第 7 位且保持组内顺序。
+    const DICT: &str = "斯塔\tsi ta\t9000\n双塔\tshuang ta\t8000\n桑塔\tsang ta\t7000\n\
+        水塔\tshui ta\t6000\n石塔\tshi ta\t5000\n司塔\tsi ta\t4000\n\
+        四塔\tsi ta\t3000\n死塔\tsi ta\t2000\n是\tshi\t1000\n";
+    let words =
+        WordList::parse("static\tstatic\t5000\nstart\tstart\t4500\nstate\tstate\t4000\n").unwrap();
+    let mut engine = Engine::new(Dictionary::parse(DICT).unwrap()).with_english(words);
+    engine.set_english_max_in_chinese(3);
+    engine.set_english_min_position(7);
+    engine.set_input("sta");
+    let all = texts_of(&engine);
+    assert_eq!(all[6], "static", "英文首位应精准在第 7 位: {all:?}");
+    assert_eq!(&all[6..9], ["static", "start", "state"], "{all:?}");
+    assert!(
+        all[..6].contains(&"是".to_owned()),
+        "单字应仍在第一页: {all:?}"
+    );
+}
+
+#[test]
+fn english_min_position_moves_attached_emoji_with_english_word() {
+    const DICT: &str = "吃\tchi\t5000\n拿\tna\t5000\n吃拿\tchi na\t6000\n迟纳\tchi na\t5500\n";
+    let words = WordList::parse("china\tchina\t5000\n").unwrap();
+    let emoji = crate::emoji::EmojiTable::parse("china\t🇨🇳\n").unwrap();
+    let mut engine = Engine::new(Dictionary::parse(DICT).unwrap())
+        .with_english(words)
+        .with_emoji(emoji);
+    engine.set_english_min_position(3);
+    engine.set_input("china");
+    let all = texts_of(&engine);
+    assert_eq!(all[2], "china", "{all:?}");
+    assert_eq!(all[3], "🇨🇳", "英文附属 emoji 应紧跟英文词一起挪位: {all:?}");
+}
+
+#[test]
 fn english_mode_suggests_from_the_word_list_and_keeps_the_typed_text() {
     let words = WordList::parse(
         "company\tcompany\t900\ncompare\tcompare\t500\nhello\thello\t1000\nhelp\thelp\t700\n",
@@ -513,4 +552,81 @@ fn english_word_is_not_buried_by_reading_key_choices() {
     commit(&mut engine, "wenti", "问题");
     engine.set_input("went");
     assert_eq!(texts_of(&engine)[0], "went");
+}
+
+#[test]
+fn two_letter_english_words_yield_to_chinese_abbreviations_until_learned() {
+    // 双声母简拼（wm / cf / hz）撞上元素符号或两字母缩写（Wm / cf / Hz）：未选过时中文在前，
+    // 选过一次该英文词后恢复首位
+    let dictionary =
+        Dictionary::parse("我们\two men\t9000\n吃饭\tchi fan\t8000\n或者\thuo zhe\t7000\n")
+            .unwrap();
+    let words = WordList::parse("Wm\twm\t3200\ncf\tcf\t3400\nHz\thz\t4100\n").unwrap();
+    let mut engine = Engine::new(dictionary)
+        .with_english(words)
+        .with_learner(Box::new(CountingLearner(HashMap::new())));
+
+    for (input, chinese, english) in [
+        ("wm", "我们", "Wm"),
+        ("cf", "吃饭", "cf"),
+        ("hz", "或者", "Hz"),
+    ] {
+        engine.set_input(input);
+        let all = texts_of(&engine);
+        assert_eq!(all[0], chinese, "{input}: {all:?}");
+        assert_eq!(all[1], english, "{input}: {all:?}");
+    }
+
+    engine.set_input("hz");
+    let hz = engine
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .find(|c| c.text == "Hz")
+        .unwrap();
+    engine.commit(&hz);
+    engine.set_input("hz");
+    assert_eq!(texts_of(&engine)[0], "Hz");
+}
+
+#[test]
+fn english_completions_do_not_hijack_abbreviations_covered_by_chinese_words() {
+    let dictionary =
+        Dictionary::parse("时间\tshi jian\t9000\n但是\tdan shi\t9000\n为什么\twei shen me\t9000\n")
+            .unwrap();
+    let words = WordList::parse(
+        "Shijiazhuang\tshijiazhuang\t2400\ndanseuse\tdanseuse\t2100\nWSMan\twsman\t1800\n\
+         women\twomen\t5600\nworld\tworld\t5800\n",
+    )
+    .unwrap();
+    let mut engine = Engine::new(dictionary).with_english(words);
+
+    // 前全后简有整词覆盖：不出英文补全，中文排第一
+    for (input, chinese) in [("shij", "时间"), ("dans", "但是")] {
+        engine.set_input(input);
+        let items = engine.query().unwrap().candidates.items;
+        assert_eq!(items[0].text, chinese, "{input}: {items:?}");
+        assert!(
+            items.iter().all(|c| c.kind != CandidateKind::English),
+            "{input} 不应出英文补全: {items:?}"
+        );
+    }
+
+    // 纯简拼有整词覆盖：冷门补全被词频门槛滤掉，中文排第一
+    engine.set_input("wsm");
+    let all = texts_of(&engine);
+    assert_eq!(all[0], "为什么", "{all:?}");
+    assert!(!all.contains(&"WSMan".to_owned()), "{all:?}");
+
+    // 即使高频补全过门槛，纯简拼已有中文整词覆盖时也不抢首位
+    let dictionary =
+        Dictionary::parse("城市\tcheng shi\t9000\n初始化\tchu shi hua\t8000\n").unwrap();
+    let words = WordList::parse("csharp\tcsharp\t4200\n").unwrap();
+    let mut engine = Engine::new(dictionary).with_english(words);
+    engine.set_input("csh");
+    let all = texts_of(&engine);
+    assert_eq!(all[0], "城市", "{all:?}");
+    assert_eq!(all[1], "csharp", "{all:?}");
 }

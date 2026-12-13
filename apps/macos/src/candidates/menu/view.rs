@@ -8,7 +8,7 @@ use objc2_app_kit::{
     NSCompositingOperation, NSEvent, NSImage, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect};
-use qingjian_render::{FontLibrary, HitTarget, Rendered, Renderer};
+use qingjian_render::{FontLibrary, HitTarget, MenuStyle, Rendered, Renderer};
 
 use super::MenuPick;
 use crate::candidates::bitmap::{bounds, to_image};
@@ -23,7 +23,9 @@ pub struct State {
 
     hovered: Option<usize>,
 
-    dark: bool,
+    /// 按当前主题算好的画法（`Theme::menu_style`）。`open` 时给，画的时候直接用；
+    /// 深浅也在里面（配色是按当前外观解析过的），不用另外记。
+    style: MenuStyle,
 
     scale: f32,
 
@@ -125,7 +127,7 @@ impl MenuView {
     pub(super) fn open(
         &self,
         items: Vec<(u32, &'static str)>,
-        dark: bool,
+        style: MenuStyle,
         scale: f32,
         pick: MenuPick,
     ) -> Option<ViewBounds> {
@@ -133,7 +135,7 @@ impl MenuView {
             let mut state = self.ivars().borrow_mut();
             state.items = items;
             state.hovered = None;
-            state.dark = dark;
+            state.style = style;
             state.scale = scale;
             state.pick = Some(pick);
         }
@@ -184,7 +186,10 @@ impl MenuView {
         let y = point.y as f32 - rendered.content_y as f32 / rendered.scale;
         match rendered.hit_at(x, y)? {
             HitTarget::MenuItem(item) => Some(item),
-            HitTarget::Candidate(_) | HitTarget::Translation { .. } | HitTarget::Page(_) => None,
+            HitTarget::Candidate(_)
+            | HitTarget::Translation { .. }
+            | HitTarget::Page(_)
+            | HitTarget::Panel(_) => None,
         }
     }
 
@@ -194,25 +199,26 @@ impl MenuView {
             renderer,
             items,
             hovered,
-            dark,
+            style,
             scale,
             ..
         } = &mut *state;
         let renderer = renderer.get_or_insert_with(|| match FontLibrary::system("zh-CN") {
             Ok(library) => Some(Renderer::new(library)),
             Err(error) => {
-                tracing::warn!(%error, "右键菜单的字体库加载失败");
+                tracing::warn!(%error, "candidate menu font library failed to load");
                 None
             }
         });
         let Some(renderer) = renderer.as_mut() else {
             return;
         };
+        renderer.set_locale(qingjian_platform::glyph_locale::ui_glyph_locale());
         let titles: Vec<&str> = items.iter().map(|(_, title)| *title).collect();
-        let rendered = match renderer.render_menu(&titles, *hovered, *dark, *scale) {
+        let rendered = match renderer.render_menu(&titles, *hovered, style, *scale) {
             Ok(rendered) => rendered,
             Err(error) => {
-                tracing::warn!(%error, "右键菜单渲染失败");
+                tracing::warn!(%error, "candidate menu render failed");
                 return;
             }
         };

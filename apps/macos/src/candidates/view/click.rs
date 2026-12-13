@@ -1,8 +1,8 @@
 //! 鼠标点候选窗口：位图渲染器直接给点击区域，AppKit 系统绘制按排版尺寸反算候选格；
-//! 符号面板自己认格子与标签（见 `panel.rs`）。
+//! 符号面板自己认格子与标签（见 `panel.rs`），翻译框里按下就开始拖选、Shift 点击扩选区。
 
 use objc2::DefinedClass;
-use objc2_app_kit::NSEvent;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 use objc2_foundation::NSPoint;
 use qingjian_platform::LayoutMode;
 use qingjian_render::HitTarget;
@@ -28,7 +28,14 @@ impl CandidateView {
     pub(super) fn clicked(&self, event: &NSEvent) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         if self.ivars().frame.borrow().is_panel() {
-            let hit = self.panel_hit(point, event.clickCount() >= 2);
+            let hit = match self.panel_hit(point, event.clickCount() >= 2) {
+                Some(PanelMouse::Caret { position, .. }) => {
+                    self.ivars().drag.set(Some(position));
+                    let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+                    Some(PanelMouse::Caret { position, extend })
+                }
+                hit => hit,
+            };
             if let (Some(hit), Some(handler)) = (hit, &*self.ivars().on_panel_mouse.borrow()) {
                 tracing::debug!(?hit, "点击符号面板");
                 handler(hit);
@@ -63,7 +70,9 @@ impl CandidateView {
         let offset = match self.ivars().layout.get() {
             LayoutMode::Vertical => {
                 let row_height = self.columns(&frame.rows).row_height;
-                (row_height > 0.0).then(|| ((point.y - body_y) / row_height) as usize)?
+                let visual =
+                    (row_height > 0.0).then(|| ((point.y - body_y) / row_height) as usize)?;
+                vertical_row_index(visual, frame.rows.len(), frame.reversed)?
             }
             LayoutMode::Horizontal if frame.columns > 0 => {
                 let cells = self.matrix_cells(&frame);
@@ -137,5 +146,30 @@ impl CandidateView {
         if let Some(handler) = &*self.ivars().on_panel_mouse.borrow() {
             handler(PanelMouse::Scroll(rows));
         }
+    }
+}
+
+/// 竖排第 `visual` 行（从顶往下数）对应的候选下标；倒着排时最底一行才是 0 号候选。
+fn vertical_row_index(visual: usize, count: usize, reversed: bool) -> Option<usize> {
+    if visual >= count {
+        return None;
+    }
+    Some(if reversed { count - 1 - visual } else { visual })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vertical_row_index;
+
+    #[test]
+    fn maps_visual_row_in_normal_and_reversed_order() {
+        assert_eq!(vertical_row_index(0, 5, false), Some(0));
+        assert_eq!(vertical_row_index(4, 5, false), Some(4));
+        assert_eq!(vertical_row_index(5, 5, false), None);
+
+        assert_eq!(vertical_row_index(0, 5, true), Some(4));
+        assert_eq!(vertical_row_index(4, 5, true), Some(0));
+        assert_eq!(vertical_row_index(5, 5, true), None);
+        assert_eq!(vertical_row_index(0, 0, true), None);
     }
 }

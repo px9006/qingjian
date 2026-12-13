@@ -12,7 +12,7 @@ All changeable keys are in 设置 → 快捷键 (Settings → Shortcuts), and ch
 
 - With `,` `.`, comma and full stop page while you're typing pinyin, instead of committing the candidate and adding punctuation.
 - With `-` `=`, **the two keys type normally when there's nowhere to page to**: with no previous page while typing pinyin, `-` is just `-` (entering direct English input); with no next page, `=` is just `=`. The same goes for `-` among English candidates: on the first page, `-` is the hyphen in a word (`well-known`).
-- `-` `=` mean those two keys themselves, not the `_` and `+` typed with Shift.
+- On Linux, `+` (`Shift + =`) also pages to the next page; `_` still does not. On macOS and Windows, `-` `=` do not include `+`.
 - With `[` `]` or `,` `.`, the keys still act as paging keys when there's nowhere to page to, and no punctuation is inserted into your text.
 
 macOS and Windows also have 额外翻页键 (Extra paging keys): three sets you can combine, used together with the paging keys above. While typing pinyin these keys page first; operators in calculations, direct English input and the auxiliary code trigger key keep their usual roles.
@@ -40,6 +40,24 @@ When you're not typing, the arrow keys go to the app as usual. This applies in b
 With Ctrl + . 切换全半角标点 (Ctrl + . switches punctuation width) on, `Ctrl + .` (`⌃ + .` on macOS) switches punctuation between full-width and half-width for the current Chinese/English mode, without changing letters or digits and without switching Chinese/English.
 It's off by default so it doesn't take over the app's own shortcut. On macOS, English-mode punctuation is always half-width, so the shortcut doesn't switch there and the key goes to the app.
 To use a different key combination, see [Editing the configuration file](../advanced/config-file.md).
+
+## Jump to syllable by initial (macOS, Windows)
+
+按音节首字母跳光标 (Jump to syllable by initial) under 设置 → 快捷键 → 候选 (Settings → Shortcuts → Candidates) is on by default. While typing a long pinyin string, press `Ctrl + letter` (`⌃ + letter` on macOS) to jump the cursor before a matching syllable (such as `wo'jin'tian|'xiang'qu`), recalculating candidates for the pinyin before the cursor; press again to cycle through matching syllables.
+
+- Enabled explicit shortcuts take priority (such as `Ctrl + D` for single-character mode, `Ctrl + V` for next word, or Emacs-style candidate keys on macOS).
+- When no syllable starts with that letter, the key passes through to the app.
+- In Shuangpin, initials match the decoded pinyin first and fall back to the typed first key (reversed when raw keys are shown in the input box).
+- Controlled by `[shortcut] syllable_jump = true` in the configuration file.
+
+## Keys for the 2nd and 3rd candidates
+
+With 选第 2 候选快捷键 (2nd candidate key) or 选第 3 候选快捷键 (3rd candidate key) turned on under 设置 → 快捷键 (Settings → Shortcuts), pressing the chosen symbol key while typing commits the 2nd or 3rd candidate on the current page. Both are off by default; turning one on fills in `;` and `'` respectively, and you can click the key box to pick another single symbol such as `,`.
+
+- Only works while composing Chinese; when you're not typing, the key gives its usual punctuation.
+- When the current page has fewer than 2 or 3 candidates, the key does what it normally does (`'` is still the syllable separator).
+- The `;` final in Microsoft and Sogou Shuangpin, auxiliary codes, paging keys, English mode, calculations, asking about characters and the Dachen Zhuyin keys all take priority.
+- Controlled by `[shortcut] select_second = ""` and `select_third = ""` in the configuration file.
 
 ## Shortcut for switching Simplified and Traditional (Windows)
 

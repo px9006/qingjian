@@ -30,16 +30,19 @@ pub use script::translation_target;
 pub use surrounding_text::SurroundingText;
 
 use super::{
-    Engine, MIN_PREDICTION_LETTERS, PREDICTION_CANDIDATE_HINTS, is_raw, query,
-    segment_longest_prefix, take_first_chars, take_last_chars,
+    Engine, MIN_PREDICTION_LETTERS, PREDICTION_CANDIDATE_HINTS, SENTENCE_WORD_MAX_CHARS, query,
 };
 use crate::candidate::Candidate;
 use crate::engine::commit::LastCommit;
 use crate::engine::input_log::{InputLogEntry, InputLogger, InputSource};
+use crate::engine::keys::{is_raw, segment_longest_prefix, take_first_chars, take_last_chars};
 use crate::parser::{self, Segmentation};
 use crate::{sentence, shortcut};
 
 pub(crate) use pending::PendingPrediction;
+
+/// 反查一个词的读音时最多试多少种逐字音节组合：多音字多的词组合会爆，超了就放弃回灌。
+const MAX_READING_COMBINATIONS: usize = 256;
 
 impl Engine {
     /// 是否接了会联想的 Predictor；壳据此决定要不要起轮询定时器、画云朵标识。
@@ -115,17 +118,22 @@ impl Engine {
         // 九宫格敲的是数字：问云端用这次查询的拼音行，没查过这段就不发
         let nine_key_pinyin = if self.nine_key {
             let snapshot = self.last_query.borrow();
-            match snapshot.as_ref().filter(|s| s.scope == scope) {
-                Some(snapshot) => Some(snapshot.pinyin.clone()),
-                None => return None,
-            }
+            let snapshot = snapshot.as_ref().filter(|s| s.scope == scope)?;
+            Some(snapshot.pinyin.clone())
         } else {
             None
         };
         if self.english_mode
             || self.modes().is_expression(scope, self.zhuyin)
             || (nine_key_pinyin.is_none()
-                && is_raw(scope, self.modes(), self.shuangpin.as_deref(), self.zhuyin))
+                && is_raw(
+                    scope,
+                    self.modes(),
+                    self.shuangpin.as_deref(),
+                    self.zhuyin,
+                    &self.fuzzy,
+                    self.direct_aux_active().then_some(self.aux_gather_key),
+                ))
         {
             return None;
         }
@@ -164,18 +172,19 @@ impl Engine {
         if letters < MIN_PREDICTION_LETTERS {
             return None;
         }
-        let (pinyin, syllables, guess, abbreviated) = match segment_longest_prefix(pinyin_source) {
-            Ok((segmentations, tail)) => {
-                let best = segmentations.first();
-                (
-                    query::join_marked(&segmentations, tail),
-                    best.map_or(0, |s| s.syllables.len()),
-                    self.local_guess(&segmentations),
-                    best.is_some_and(mostly_abbreviated),
-                )
-            }
-            Err(_) => (pinyin_source.to_owned(), 0, String::new(), false),
-        };
+        let (pinyin, syllables, guess, abbreviated) =
+            match self.segment_longest_prefix(pinyin_source) {
+                Ok((segmentations, tail)) => {
+                    let best = segmentations.first();
+                    (
+                        query::join_marked(&segmentations, tail),
+                        best.map_or(0, |s| s.syllables.len()),
+                        self.local_guess(&segmentations),
+                        best.is_some_and(mostly_abbreviated),
+                    )
+                }
+                Err(_) => (pinyin_source.to_owned(), 0, String::new(), false),
+            };
         let request = PredictionRequest {
             sequence: self.prediction_sequence,
             manual,
@@ -185,12 +194,18 @@ impl Engine {
             pinyin,
             letters: pinyin_source.replace('\'', ""),
             syllables,
+            // 通讯录里的名字不发给云端
             candidates: candidates
                 .iter()
+                .filter(|c| !self.is_contact(&c.text))
                 .take(PREDICTION_CANDIDATE_HINTS)
                 .map(|c| c.text.clone())
                 .collect(),
-            guess: guess.clone(),
+            guess: if self.mentions_contact(&guess) {
+                String::new()
+            } else {
+                guess.clone()
+            },
             // 简拼（半数以上音节是缩写）不问词：模型按声母凑出来的大多是生造词（复合语气、符号映射），
             // 只问整句补全；问字模式的答案不受这条限制（答案本来就对不上问题的拼音）。
             max_items: if abbreviated && !question {
@@ -200,6 +215,7 @@ impl Engine {
             },
             want_sentence: policy.sentence && !question,
             text: String::new(),
+            source_language: String::new(),
             target_language: String::new(),
         };
         self.pending_predictions.insert(
@@ -218,7 +234,27 @@ impl Engine {
     /// （`translation_target`）。提供方不可用、私密输入中、文字为空时不发，返回 `None`；
     /// 译文从 [`Self::poll_prediction`] 的 `sentence` 里出。不进学习、不动缓冲区。
     pub fn request_translation(&mut self, text: &str) -> Option<u64> {
-        self.submit_translation(text, true)
+        self.submit_translation_kind(text, true, PredictionKind::Translate, None, None)
+    }
+
+    /// 指定语言对（`source` ⇄ `target`）发起翻译（不依赖学习语言设置）。
+    /// 提供方不可用、私密输入中、文字为空或两端语种相同时返回 `None`。
+    pub fn request_translation_between(
+        &mut self,
+        text: &str,
+        source: crate::Language,
+        target: crate::Language,
+    ) -> Option<u64> {
+        if source == target {
+            return None;
+        }
+        self.submit_translation_kind(
+            text,
+            true,
+            PredictionKind::Translate,
+            Some(source),
+            Some(target),
+        )
     }
 
     /// 为候选词按当前学习语言重新生成一条译文。结果在 `sentence` 字段返回。
@@ -228,23 +264,70 @@ impl Engine {
             restored.as_deref().unwrap_or(text),
             true,
             PredictionKind::CandidateTranslation,
+            None,
+            None,
         )
     }
 
-    /// 为当前整句候选请求译文。和组句联想一样等停键，避免输入变化时重复发出。
-    pub fn request_sentence_translation(&mut self, text: &str) -> Option<u64> {
-        self.submit_translation(text, false)
+    /// 为平台自有候选请求指定语言的译文（例如越南语候选固定译成中文）。
+    pub fn request_candidate_translation_to(
+        &mut self,
+        text: &str,
+        language: crate::Language,
+    ) -> Option<u64> {
+        let text = text.trim();
+        if !self.predictor.is_enabled() || self.private || text.is_empty() {
+            return None;
+        }
+        self.prediction_sequence += 1;
+        let sequence = self.prediction_sequence;
+        self.pending_predictions
+            .retain(|_, pending| !is_translation(pending.kind));
+        self.pending_predictions.insert(
+            sequence,
+            PendingPrediction {
+                kind: PredictionKind::CandidateTranslation,
+                scope: String::new(),
+                question_guess: String::new(),
+            },
+        );
+        self.predictor.submit(PredictionRequest {
+            sequence,
+            manual: true,
+            kind: PredictionKind::CandidateTranslation,
+            before: String::new(),
+            after: String::new(),
+            pinyin: String::new(),
+            letters: String::new(),
+            syllables: 0,
+            candidates: Vec::new(),
+            guess: String::new(),
+            max_items: 1,
+            want_sentence: true,
+            text: text.to_owned(),
+            source_language: String::new(),
+            target_language: language.code().to_owned(),
+        });
+        Some(sequence)
     }
 
-    fn submit_translation(&mut self, text: &str, manual: bool) -> Option<u64> {
-        self.submit_translation_kind(text, manual, PredictionKind::Translate)
+    /// 面板翻译组：目标语言由用户选定（外文原文已在框里换成中文），与「翻译选中文字」走同一个提供方。
+    pub(crate) fn submit_panel_translation(
+        &mut self,
+        text: &str,
+        language: crate::Language,
+    ) -> Option<u64> {
+        self.submit_translation_kind(text, true, PredictionKind::Translate, None, Some(language))
     }
 
+    /// `target` 为 `None` 时按学习语言定：候选译文就是学习语言，其余按原文是不是外文换（`translation_target`）。
     fn submit_translation_kind(
         &mut self,
         text: &str,
         manual: bool,
         kind: PredictionKind,
+        source: Option<crate::Language>,
+        target: Option<crate::Language>,
     ) -> Option<u64> {
         let candidate = kind == PredictionKind::CandidateTranslation;
         let text = if manual && !candidate {
@@ -281,10 +364,11 @@ impl Engine {
             max_items: 1,
             want_sentence: true,
             text: text.to_owned(),
-            target_language: if kind == PredictionKind::CandidateTranslation {
-                learning.code()
-            } else {
-                translation_target(text, learning).code()
+            source_language: source.map_or_else(String::new, |language| language.code().to_owned()),
+            target_language: match target {
+                Some(language) => language.code(),
+                None if kind == PredictionKind::CandidateTranslation => learning.code(),
+                None => translation_target(text, learning).code(),
             }
             .to_owned(),
         };
@@ -331,7 +415,7 @@ impl Engine {
             .retain(|_, pending| is_translation(pending.kind));
     }
 
-    /// 作废当前整句候选翻译；候选变化、清空输入或关闭功能时调用。
+    /// 作废在等的文字翻译（翻译选中文字、移动端的翻译框）；清空或关掉翻译框时调。
     pub fn cancel_sentence_translation(&mut self) {
         self.pending_predictions
             .retain(|_, pending| pending.kind != PredictionKind::Translate);
@@ -352,6 +436,9 @@ impl Engine {
             .or_else(|| self.predictor.poll())
         {
             if let Some(pending) = self.pending_predictions.remove(&prediction.sequence) {
+                if self.answer_panel_translation(prediction.sequence, &prediction.sentence) {
+                    continue;
+                }
                 // 问字的答案、翻译的译文和敲的拼音本来就对不上，只有组句联想的云端词要校验
                 if pending.kind == PredictionKind::Question {
                     let guess = &pending.question_guess;
@@ -416,16 +503,20 @@ impl Engine {
         });
     }
 
-    /// 用户接受一条整句补全：作用域内的拼音作废、句子上屏。句子没有拼音，记不了词频与用户词，
+    /// 用户接受一条整句补全：作用域内的拼音作废、句子上屏。句子没有拼音，记不了词频，
     /// 但按语言模型把它切成词（[`sentence::segment_text`]）逐条记进个人 n-gram，与选整句候选一样；
     /// 标点处断句，句尾是标点时之后的词按句首记。整句退格删光再重打时这些转移一并退回。
+    /// 切出的词逐词反查词库能对齐读音、且整句满足本地整句同样的回灌条件时（单句、几个多字词拼成、
+    /// 总字数不超限，issue #604），以整句读音为键走 `finish_buffer` 学成用户词，
+    /// 记进这次上屏的 `phrase`，退格撤销时一并退回；对不齐就只记 n-gram。
     pub fn accept_prediction(&mut self, text: &str) -> String {
+        self.chain.clear_code_words();
         // 壳送回来的是繁体那份：先换回简体，下面的学习、日志、n-gram 一律看简体
         let traditional_text = text.to_owned();
         let restored = self.traditional.restore(text);
         let text = restored.as_deref().unwrap_or(text);
         let (_, input) = self.whole_scope();
-        self.apply_retraction(&input, text);
+        self.apply_retraction(&input, "", text);
         self.recording.clear();
         let keys = self.composition.scope().to_owned();
         let log_id = self.log_commit(&keys, text, InputSource::CloudSentence);
@@ -434,18 +525,45 @@ impl Engine {
         self.composition.drain_scope();
         self.punctuation.note_committed(text);
         self.note_text(text);
+        let mut phrase = None;
         match sentence::segment_text(text, &*self.language_model) {
             Some(clauses) => {
                 let buffer_left = !self.composition.is_empty();
                 let count = clauses.len();
-                for (index, words) in clauses.iter().enumerate() {
+                // 回灌要整句读音当学习键：云端补全只敲了开头，敲的拼音对不齐整句，
+                // 读音只能逐词反查词库（见 [`Self::sentence_readings`]）；多句不合成
+                let readings = if !buffer_left && count == 1 {
+                    self.sentence_readings(&clauses[0])
+                } else {
+                    None
+                };
+                if let Some(readings) = &readings
+                    && !self.chain.same_buffer()
+                {
+                    let key: String = readings.iter().flatten().cloned().collect();
+                    self.chain.begin_buffer(key);
+                }
+                for (clause_index, words) in clauses.iter().enumerate() {
                     // 第一句接着前面上屏的词；标点之后的各句从句首起
-                    if index > 0 {
+                    if clause_index > 0 {
                         self.chain.reset();
                     }
-                    for word in words {
-                        self.record_word(word, &[], 1, false, buffer_left || index + 1 < count);
+                    for (word_index, word) in words.iter().enumerate() {
+                        let syllables: &[String] = match &readings {
+                            Some(readings) => &readings[word_index],
+                            None => &[],
+                        };
+                        self.record_word(
+                            word,
+                            syllables,
+                            1,
+                            false,
+                            buffer_left || clause_index + 1 < count,
+                        );
                     }
+                }
+                if readings.is_some() {
+                    phrase = self.finish_buffer(SENTENCE_WORD_MAX_CHARS);
                 }
                 if text.chars().last().is_some_and(|c| !c.is_alphanumeric()) {
                     self.chain.reset();
@@ -458,6 +576,8 @@ impl Engine {
             text: text.to_owned(),
             chars: traditional_text.chars().count(),
             tail: traditional_text.chars().last(),
+            english_tail: crate::spacing::trailing_spaced_word(&traditional_text)
+                .map(str::to_owned),
             input,
             chosen: None,
             choice: None,
@@ -465,10 +585,80 @@ impl Engine {
             typos: Vec::new(),
             erased: 0,
             log_id,
-            phrase: None,
+            phrase,
         };
         self.remember_commit(commit);
         self.take_held() + &traditional_text
+    }
+
+    /// 云端整句回灌成用户词需要的读音：与本地整句同一组条件（至少两个词、每个词不止一个字、
+    /// 总字数不超过 [`SENTENCE_WORD_MAX_CHARS`]），切出的词逐词反查词库，整句都对得上才返回。
+    fn sentence_readings(&self, words: &[String]) -> Option<Vec<Vec<String>>> {
+        let chars: usize = words.iter().map(|w| w.chars().count()).sum();
+        if words.len() < 2
+            || chars > SENTENCE_WORD_MAX_CHARS
+            || words.iter().any(|w| w.chars().count() < 2)
+        {
+            return None;
+        }
+        words.iter().map(|w| self.word_reading(w)).collect()
+    }
+
+    /// 一个词在词库里的读音：逐字列出词库认的音节再组合验证，组合起来词库里有这个词才算数，
+    /// 多音字靠词级命中定读音。组合数太多就放弃，宁可不学也不学错读音。
+    fn word_reading(&self, word: &str) -> Option<Vec<String>> {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let mut per_char: Vec<Vec<&str>> = Vec::with_capacity(chars.len());
+        let mut combinations: usize = 1;
+        for ch in &chars {
+            let ch = ch.to_string();
+            let readings: Vec<&str> = parser::SYLLABLES
+                .iter()
+                .copied()
+                .filter(|syllable| self.char_reads(&ch, syllable))
+                .collect();
+            if readings.is_empty() {
+                return None;
+            }
+            combinations = combinations.checked_mul(readings.len())?;
+            if combinations > MAX_READING_COMBINATIONS {
+                return None;
+            }
+            per_char.push(readings);
+        }
+        let mut indices = vec![0usize; chars.len()];
+        loop {
+            let combo: Vec<String> = per_char
+                .iter()
+                .zip(&indices)
+                .map(|(options, &index)| options[index].to_owned())
+                .collect();
+            let refs: Vec<&str> = combo.iter().map(String::as_str).collect();
+            let attested = self.all_dictionaries().into_iter().any(|dictionary| {
+                dictionary
+                    .lookup(&refs, false)
+                    .iter()
+                    .any(|hit| hit.exact && hit.text == word)
+            });
+            if attested {
+                return Some(combo);
+            }
+            let mut position = indices.len();
+            loop {
+                if position == 0 {
+                    return None;
+                }
+                position -= 1;
+                indices[position] += 1;
+                if indices[position] < per_char[position].len() {
+                    break;
+                }
+                indices[position] = 0;
+            }
+        }
     }
 
     /// 云端词学成用户词时用哪套音节。模型给的读音偶有错（我的 → wo di），错读音学进去以后只会按错读音出来，

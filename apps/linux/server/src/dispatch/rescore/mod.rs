@@ -20,15 +20,15 @@ pub(crate) use self::loader::ModelLoader;
 pub(crate) use self::state::RescoreState;
 use super::Router;
 use super::composed::{Composed, marked_parts};
+use super::reload::RESULT_POLL_INTERVAL;
 
 /// 空闲时主循环多久醒一次：到点落盘学习数据。
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
-/// 含章·通变：用户目录（设置里下载的、或自己放的）优先于随包的。含章·知微已下线，它的目录不再找。
-pub fn find_model(user_dir: Option<&Path>, bundled_root: &Path) -> Option<PathBuf> {
+/// 含章·通变：下载的（`downloads/models/`，或自己放的）优先于随包的。含章·知微已下线，它的目录不再找。
+pub fn find_model(downloaded: Option<&Path>, bundled_root: &Path) -> Option<PathBuf> {
     let candidates = [
-        user_dir.map(|dir| dir.join("models/hanzhang-tongbian")),
-        user_dir.map(|dir| dir.join("model-p2c")),
+        downloaded.map(|dir| dir.join("hanzhang-tongbian")),
         Some(bundled_root.join("data/models/hanzhang-tongbian")),
     ];
     candidates
@@ -52,14 +52,19 @@ impl Router {
         }
     }
 
-    /// 热加载时 `[model]` 变了：开就后台加载，关就卸掉。
-    pub(super) fn apply_model_config(&mut self, config: &LocalModelConfig) {
+    /// 热加载时 `[model]` 或模型目录文件变了：先卸掉旧模型，再按新配置和最新路径加载。
+    pub(super) fn apply_model_config(
+        &mut self,
+        config: &LocalModelConfig,
+        model_path: Option<PathBuf>,
+    ) {
+        self.model_path = model_path;
+        self.model_loader = None;
+        self.engine.set_async_sentence_scorer(None);
+        self.rescore.stop();
         if config.enabled {
             self.load_local_model();
         } else {
-            self.model_loader = None;
-            self.engine.set_async_sentence_scorer(None);
-            self.rescore.stop();
             tracing::info!("本地整句模型已卸载（[model] enabled = false）");
         }
     }
@@ -128,11 +133,16 @@ impl Router {
         }
     }
 
-    /// 主循环下次该多久后来一次 [`Router::tick`]：在等重排就按它的节拍，否则按落盘学习的一秒。
+    /// 等待重排或配置加载时按较短节拍轮询，空闲时一秒检查一次。
     pub fn next_tick(&self) -> Duration {
+        let idle = if self.reload_task.is_some() {
+            RESULT_POLL_INTERVAL
+        } else {
+            IDLE_TICK
+        };
         self.rescore
             .next_deadline()
-            .map_or(IDLE_TICK, |deadline| deadline.min(IDLE_TICK))
+            .map_or(idle, |deadline| deadline.min(idle))
     }
 
     /// 防抖到点就发请求；在等结果就收一次，收到了重查并重建当前布局。
@@ -212,7 +222,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         // 含章·知微已下线：只有它的时候什么都不加载
-        let zhiwei = user.join("models/hanzhang-zhiwei/model.qjm");
+        let zhiwei = user.join("hanzhang-zhiwei/model.qjm");
         std::fs::create_dir_all(zhiwei.parent().unwrap()).unwrap();
         std::fs::write(&zhiwei, b"").unwrap();
         assert_eq!(find_model(Some(&user), &bundled), None);
@@ -222,16 +232,10 @@ mod tests {
         std::fs::write(&bundled_p2c, b"").unwrap();
         assert_eq!(find_model(Some(&user), &bundled), Some(bundled_p2c));
 
-        let user_p2c = user.join("models/hanzhang-tongbian/model.qjm");
+        let user_p2c = user.join("hanzhang-tongbian/model.qjm");
         std::fs::create_dir_all(user_p2c.parent().unwrap()).unwrap();
         std::fs::write(&user_p2c, b"").unwrap();
-        assert_eq!(find_model(Some(&user), &bundled), Some(user_p2c.clone()));
-        let legacy_p2c = user.join("model-p2c/model.qjm");
-        std::fs::create_dir_all(legacy_p2c.parent().unwrap()).unwrap();
-        std::fs::write(&legacy_p2c, b"").unwrap();
-        assert_eq!(find_model(Some(&user), &bundled), Some(user_p2c.clone()));
-        std::fs::remove_file(&user_p2c).unwrap();
-        assert_eq!(find_model(Some(&user), &bundled), Some(legacy_p2c));
+        assert_eq!(find_model(Some(&user), &bundled), Some(user_p2c));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

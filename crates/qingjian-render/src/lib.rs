@@ -5,11 +5,14 @@
 //!
 //! 设计与验收见 `docs/design/rendering.md`。
 
+#![forbid(unsafe_code)]
+
 mod frame;
 mod icon;
 mod keyboard;
 mod layout;
 mod material;
+mod panel;
 pub mod preview;
 mod renderer;
 pub mod sample;
@@ -23,5 +26,10 @@ pub use frame::{Frame, Mode, Preedit, PreeditSegment, PreeditStyle, Row, Tone};
 pub use keyboard::{Keyboard, Keycap, KeycapState, Root};
 pub use layout::Layout;
 pub use material::{Material, MaterialBacking};
-pub use renderer::{HitRegion, HitTarget, Rendered, RenderedStatus, Renderer, StatusCell};
+pub use panel::{PanelCell, PanelFrame, PanelTranslate};
+pub use renderer::{
+    HitRegion, HitTarget, MenuStyle, PanelHit, PreeditHit, Rendered, RenderedStatus, Renderer,
+    StatusCell,
+};
+pub use theme::PanelCorners;
 pub use theme::{KeyboardColors, TextSizes, Theme, ThemeError, ThemeLibrary};

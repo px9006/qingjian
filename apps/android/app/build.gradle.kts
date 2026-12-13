@@ -7,6 +7,11 @@ plugins {
 val repoRoot = rootDir.resolve("../..").canonicalFile
 val nativeLibs = layout.buildDirectory.dir("native/jniLibs")
 val bundledAssets = layout.buildDirectory.dir("bundled/assets")
+val androidAbis = providers.gradleProperty("androidAbis").orElse("arm64-v8a").get()
+    .split(",").map(String::trim).filter(String::isNotEmpty)
+require(androidAbis.isNotEmpty() && androidAbis.all { it in setOf("arm64-v8a", "x86_64") }) {
+    "androidAbis must contain arm64-v8a or x86_64"
+}
 
 // 版本号取 core/Cargo.toml；versionCode = 主*10000 + 次*100 + 修订，-dev 与正式版同号
 val appVersion = rootDir.resolve("core/Cargo.toml").readLines()
@@ -29,7 +34,7 @@ android {
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersion
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += androidAbis }
     }
 
     if (releaseKeystore != null) {
@@ -43,7 +48,18 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     buildTypes {
+        debug {
+            // 手机上装着发版签名的包时并排装调试版（-PsideBySide），不用卸载、不丢数据；改叫「青简测试」，桌面与输入法列表里分得清
+            if (project.hasProperty("sideBySide")) {
+                applicationIdSuffix = ".dev"
+                versionNameSuffix = "-test"
+            }
+        }
         release {
             isMinifyEnabled = false
             if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
@@ -59,6 +75,7 @@ android {
         jniLibs.srcDir(nativeLibs)
         assets.srcDir(bundledAssets)
     }
+    if (project.hasProperty("sideBySide")) sourceSets["debug"].res.srcDir("src/sideBySide/res")
 }
 
 kotlin {
@@ -70,13 +87,13 @@ kotlin {
 // Rust 侧：cargo ndk 编出 libqingjian_android.so，放进 jniLibs 源目录。要先 `cargo install cargo-ndk`。
 val cargoNdk by tasks.registering(Exec::class) {
     group = "qingjian"
-    description = "cargo ndk 编译 qingjian-android（arm64-v8a，release）"
+    description = "cargo ndk 编译 qingjian-android（${androidAbis.joinToString()}，release）"
     workingDir = repoRoot
     val ndkDir = android.sdkDirectory.resolve("ndk/${android.ndkVersion}")
     environment("ANDROID_NDK_HOME", ndkDir.absolutePath)
     commandLine(
         "cargo", "ndk",
-        "-t", "arm64-v8a",
+        *androidAbis.flatMap { listOf("-t", it) }.toTypedArray(),
         "--platform", "26",
         "-o", nativeLibs.get().asFile.absolutePath,
         "build", "-p", "qingjian-android", "--release", "--locked",
@@ -93,25 +110,24 @@ val stageData by tasks.registering(Sync::class) {
     val hasGenerated = generated.resolve("dict.qj").isFile
     into(bundledAssets.map { it.dir("data") })
     if (hasGenerated) {
-        from(generated) {
-            // 学习语言可选，几门语言的释义表都带上（共约 65 MB）
-            include("dict.qj", "lm.qj", "glossary-*.qj", "english.tsv")
-        }
-        // 随包领域词库（与 PC 同一份），词库页里勾选
-        from(generated.resolve("dicts")) { into("dicts") }
+        // 随包词库按 tools/release/dicts.lock 从词库仓库取，语言模型（含章·章句轻量版 zhangju-lite.qjm）按 models.lock 取（data-fetch.sh 解到 data/generated/）；安卓没有越南语输入，不带越南语两本。
+        // 其他释义表与领域词库在设置里下载
+        from(generated) { include("dict.qj", "zhangju-lite.qjm", "glossary-en.qj", "glossary-zh.qj", "english.qj", "dicts/idioms.qj", "dicts/general.qj") }
+        // 五笔码表（形码方案用，与 PC 随包的同一本），放在数据目录顶层
+        from(generated.resolve("schemes")) { include("wubi86.qj") }
     } else {
         from(repoRoot.resolve("assets/sample")) { include("dict.tsv", "glossary-en.tsv", "english.tsv") }
     }
     from(repoRoot.resolve("assets/emoji")) { include("emoji-zh.tsv", "emoji-en.tsv") }
     // 词汇等级表（英语 CEFR、日语 JLPT），生词本按级筛与统计页按级分用
     from(repoRoot.resolve("assets/levels")) { include("levels-*.tsv") }
-    // 五笔码表（形码方案用，与 PC 随包的同一份），解出来仍叫 wubi86.tsv
-    from(repoRoot.resolve("assets/schemes/wubi86")) {
-        include("table.tsv")
-        rename { "wubi86.tsv" }
-    }
 }
 
 tasks.named("preBuild") {
     dependsOn(cargoNdk, stageData)
+}
+
+dependencies {
+    implementation("androidx.autofill:autofill:1.3.0")
+    testImplementation("junit:junit:4.13.2")
 }

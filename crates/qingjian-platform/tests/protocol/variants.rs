@@ -11,9 +11,9 @@
 use std::io::Cursor;
 
 use qingjian_platform::protocol::{
-    ClientMessage, Frame, IndicatorCommand, IndicatorState, InputSettings, KeyEvent, KeyModifiers,
-    KeyOutcome, PreeditKind, PreeditSegment, ScreenRect, ServerMessage, SessionId, read_message,
-    write_message,
+    CaretEdit, ClientMessage, Frame, IndicatorCommand, IndicatorState, InputSettings, KeyEvent,
+    KeyModifiers, KeyOutcome, PreeditKind, PreeditSegment, ScreenRect, ServerMessage, SessionId,
+    read_message, write_message,
 };
 
 /// 一个够用的 `Frame`。字段不全填，`Default` 的部分留默认值——
@@ -89,9 +89,17 @@ fn client_messages() -> Vec<ClientMessage> {
             rect: screen_rect(),
         },
         ClientMessage::HideCandidates { session },
+        ClientMessage::CandidateHit {
+            session,
+            hit: qingjian_platform::protocol::CandidateHit::Translation {
+                candidate: 1,
+                sense: 0,
+            },
+        },
         ClientMessage::ModeChanged {
             session,
             english: true,
+            vietnamese: true,
         },
         ClientMessage::SyncMode { session },
         ClientMessage::ImeSwitched { session },
@@ -102,6 +110,10 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Indicator {
             session,
             command: IndicatorCommand::OpenSymbolPanel,
+        },
+        ClientMessage::Indicator {
+            session,
+            command: IndicatorCommand::ShowMenu { x: 1820, y: 1040 },
         },
         ClientMessage::CloseSession { session },
     ]
@@ -121,6 +133,7 @@ fn server_messages() -> Vec<ServerMessage> {
             commit: None,
             frame: frame(),
             english: None,
+            caret: None,
         },
         // `commit` 的 `Some` 侧：上屏时带文字。只测 `None` 的话，`Option` 的序列化形状变了没人发现。
         ServerMessage::KeyResult {
@@ -129,6 +142,18 @@ fn server_messages() -> Vec<ServerMessage> {
             commit: Some("上屏".to_owned()),
             frame: Frame::default(),
             english: Some(true),
+            caret: Some(CaretEdit::Back(1)),
+        },
+        ServerMessage::KeyResult {
+            session,
+            outcome: KeyOutcome::Passthrough,
+            commit: None,
+            frame: Frame::default(),
+            english: None,
+            caret: Some(CaretEdit::DeletePair {
+                opener: '（',
+                closer: '）',
+            }),
         },
         ServerMessage::Committed {
             session,
@@ -146,12 +171,14 @@ fn server_messages() -> Vec<ServerMessage> {
         ServerMessage::ModeSync {
             session,
             english: Some(false),
+            vietnamese: Some(false),
             input: InputSettings::default(),
             indicator: IndicatorState::default(),
         },
         ServerMessage::ModeSync {
             session,
             english: Some(true),
+            vietnamese: Some(true),
             input: InputSettings::default(),
             indicator: IndicatorState::default(),
         },

@@ -159,6 +159,19 @@ fn punctuation_mode_does_not_change_custom_text() {
     assert_eq!(e.punctuate(';'), Some("；"));
 }
 
+// #893：写代码要的 ` 可以指定在中文模式下保持半角，别的标点照转
+#[test]
+fn listed_symbols_stay_half_width() {
+    let mut e = engine();
+    assert_eq!(e.punctuate('`'), Some("·"));
+    e.set_half_width_symbols("`;a");
+    assert_eq!(e.punctuate('`'), None);
+    assert_eq!(e.punctuate(';'), None);
+    assert_eq!(e.punctuate(','), Some("，"));
+    e.set_half_width_symbols("");
+    assert_eq!(e.punctuate('`'), Some("·"));
+}
+
 #[test]
 fn custom_exact_codes_override_mode_prefixes_but_not_longer_input() {
     let mut e = engine();
@@ -251,7 +264,7 @@ fn time_variables_expand_in_candidates_but_pins_keep_the_template() {
     .unwrap();
     e.set_input("rqx");
     let items = e.query().unwrap().candidates.items;
-    let year = jiff::Zoned::now().year();
+    let year = jiff::ZonedDateTime::now().year();
     assert_eq!(items[0].text, format!("今天{year}年"));
     assert_eq!(items[1].text, "{year}");
     assert_eq!(
@@ -259,4 +272,76 @@ fn time_variables_expand_in_candidates_but_pins_keep_the_template() {
         Some(("rqx".to_owned(), "今天{year}年".to_owned()))
     );
     assert_eq!(e.commit(&items[0]), format!("今天{year}年"));
+}
+
+/// #1038：置顶的自定义短语参与造词判重，同一拼音下分次选出时不再重复写进用户词表。
+#[test]
+fn pinned_custom_phrase_prevents_duplicate_user_word() {
+    let dict = Dictionary::parse("青\tqing\t500\n简\tjian\t500\n").unwrap();
+    let mut e = Engine::new(dict).with_learner(Box::new(WordLearner::default()));
+    e.set_custom_phrases(vec![phrase("qingjian", 20, "青简")])
+        .unwrap();
+    let probe = Candidate {
+        text: "青简".to_owned(),
+        kind: CandidateKind::Chinese,
+        syllables: vec!["qing".to_owned(), "jian".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+
+    // 分次手选「青」+「简」拼出「青简」，达到自动造词阈值；因已有同码自定义短语，不应再写进用户词表
+    for _ in 0..3 {
+        e.set_input("qingjian");
+        let first = e
+            .query()
+            .unwrap()
+            .candidates
+            .items
+            .into_iter()
+            .find(|c| c.text == "青")
+            .unwrap();
+        e.commit(&first);
+        let second = e
+            .query()
+            .unwrap()
+            .candidates
+            .items
+            .into_iter()
+            .find(|c| c.text == "简")
+            .unwrap();
+        e.commit(&second);
+    }
+    assert!(
+        !e.is_user_word(&probe),
+        "已置顶为自定义短语的词不应重复造进用户词表"
+    );
+
+    // 停用该自定义短语后再选一次即正常造进用户词表
+    let mut disabled = phrase("qingjian", 20, "青简");
+    disabled.enabled = false;
+    e.set_custom_phrases(vec![disabled]).unwrap();
+    e.set_input("qingjian");
+    let first = e
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .find(|c| c.text == "青")
+        .unwrap();
+    e.commit(&first);
+    let second = e
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .find(|c| c.text == "简")
+        .unwrap();
+    e.commit(&second);
+    assert!(
+        e.is_user_word(&probe),
+        "停用自定义短语后应可正常造进用户词表"
+    );
 }

@@ -1,7 +1,8 @@
-//! 输入方案与语言的切换：九宫格、注音、双拼、五笔、繁体、日语、中英。
+//! 输入方案与语言的切换：九宫格与十四键、注音、双拼、五笔、繁体、日语、中英。
 
 use std::str::FromStr;
 
+use qingjian_core::nine_key::Keypad;
 use qingjian_core::{CodeScheme, RomajiComposer, ShuangpinScheme, TraditionalVariant};
 use qingjian_dictionary::CodeTable;
 
@@ -9,10 +10,13 @@ use super::Session;
 use crate::frame::Frame;
 
 impl Session {
-    /// 切换九宫格方案：组句中的输入先原样上屏（数字与字母的缓冲区互不通用）。
-    pub fn set_nine_key(&mut self, on: bool) -> Frame {
+    /// 切换九宫格 / 十四键方案（`keypad` 为 `None` 是全键盘）：组句中的输入先原样上屏（各键盘的缓冲区互不通用）。
+    pub fn set_nine_key(&mut self, keypad: Option<Keypad>) -> Frame {
         let raw = self.engine.take_raw();
-        self.engine.set_nine_key(on);
+        self.engine.set_nine_key(keypad.is_some());
+        if let Some(keypad) = keypad {
+            self.engine.set_keypad(keypad);
+        }
         self.refresh(raw)
     }
 
@@ -34,15 +38,21 @@ impl Session {
     }
 
     /// 五笔（86 版）开关，与 PC 的 `[general] code = "wubi86"` 同一套：`mixed` 时拼音也开着（混输，编码打全的五笔候选在前），
-    /// 否则只用形码。组句中的输入先原样上屏。码表读不了就留在拼音，原因写日志。
-    pub fn set_wubi(&mut self, on: bool, mixed: bool) -> Frame {
+    /// 否则只用形码；`clear_on_empty` 同 PC 的 `[code.wubi86] clear_on_empty`（只对单用形码生效）。
+    /// 组句中的输入先原样上屏。码表读不了就留在拼音，原因写日志。
+    pub fn set_wubi(&mut self, on: bool, mixed: bool, clear_on_empty: bool) -> Frame {
         let raw = self.engine.take_raw();
         let scheme = if on {
             CodeTable::from_path(&self.code_table)
                 .inspect_err(|error| {
                     tracing::error!(%error, path = %self.code_table.display(), "五笔码表读取失败，仍用拼音");
                 })
-                .map(|table| CodeScheme::new(WUBI_LOG_KEY, table))
+                .map(|table| {
+                    let mut scheme = CodeScheme::new(WUBI_LOG_KEY, table);
+                    scheme.wubi_phrases = true;
+                    scheme.clear_on_empty = clear_on_empty;
+                    scheme
+                })
                 .ok()
         } else {
             None

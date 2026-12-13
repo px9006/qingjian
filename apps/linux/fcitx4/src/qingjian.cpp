@@ -152,7 +152,7 @@ bool Engine::connect(Session *session) {
         flushRetired();
         nlohmann::json response;
         session->generation = generation_;
-        if (!connection_.send({{"OpenSession", {{"session", session->id}, {"app", ""}, {"protocol", 9}}}}, &response)
+        if (!connection_.send({{"OpenSession", {{"session", session->id}, {"app", ""}, {"protocol", 11}}}}, &response)
             || response.at("Update").at("session") != session->id
             || response.at("Update").at("linux_ui").at("version") != 3)
             throw std::runtime_error("open session");
@@ -265,9 +265,9 @@ void Engine::render(Session *session, const nlohmann::json &frame) {
     FcitxInputStateSetCursorPos(input, static_cast<int>(byteCursor));
     FcitxInputStateSetClientCursorPos(input, static_cast<int>(byteCursor));
     const auto &items = frame.at("candidates").at("items");
-    if (!items.is_array() || items.size() > 9) throw std::runtime_error("candidate count");
-    FcitxCandidateWordSetPageSize(list, 9);
-    FcitxCandidateWordSetChoose(list, "123456789");
+    if (!items.is_array() || items.size() > 10) throw std::runtime_error("candidate count");
+    FcitxCandidateWordSetPageSize(list, 10);
+    FcitxCandidateWordSetChoose(list, "1234567890");
     FcitxCandidateWordSetLayoutHint(list, frame.value("layout", "horizontal") == "vertical" ? CLH_Vertical : CLH_Horizontal);
     FcitxCandidateWordSetOverridePaging(list, frame.at("page").get<int>() > 0,
         frame.at("page").get<int>() + 1 < frame.at("page_count").get<int>(), onPage, this, nullptr);

@@ -11,10 +11,12 @@ use bamboo_slip::taffy::{
 
 use super::layout_style;
 use super::{Builder, Context};
-use crate::theme::file::node::{BoxSpec, FillSpec, NodeKind, NodeSpec, Span, StopSpec};
+use crate::theme::Theme;
+use crate::theme::file::ColorSpec;
+use crate::theme::file::node::{BoxSpec, FillSpec, NodeKind, NodeSpec, RepeatSpec, Span, StopSpec};
 use bamboo_slip::Color;
 use bamboo_slip::RenderError;
-use bamboo_slip::{BoxPaint, Fill, Visual};
+use bamboo_slip::{BoxPaint, Fill, NineSlice, SliceRepeat, Visual};
 
 impl Builder<'_> {
     pub(super) fn frame(
@@ -37,6 +39,10 @@ impl Builder<'_> {
         };
         // 第一个实例化的框就是窗口根节点
         let material = self.material_root.take();
+        let radius = match (&material, self.material_corner) {
+            (Some(_), Some(corner)) => corner,
+            _ => *radius,
+        };
         if material.is_some() {
             self.root_radius = radius * self.scale;
         }
@@ -97,46 +103,9 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// 填充写法 → 画法：颜色按数据与外观解析，图片从主题素材取（没有就不画；SVG 不管 `scale`，它的单位就是点）。
+    /// 填充写法 → 画法，颜色按当前数据与外观取值。
     fn fill(&self, fill: &FillSpec, ctx: Context) -> Option<Fill> {
-        let stops = |stops: &[StopSpec]| -> Vec<(Color, f32)> {
-            let last = stops.len().saturating_sub(1).max(1) as f32;
-            stops
-                .iter()
-                .enumerate()
-                .map(|(i, stop)| match stop {
-                    StopSpec::At(color, position) => (self.color(color, ctx), *position),
-                    StopSpec::Even(color) => (self.color(color, ctx), i as f32 / last),
-                })
-                .collect()
-        };
-        Some(match fill {
-            FillSpec::Color(color) => Fill::Solid(self.color(color, ctx)),
-            FillSpec::Linear { linear, stops: s } => Fill::Linear {
-                angle: *linear,
-                stops: stops(s),
-            },
-            FillSpec::Radial { radial, stops: s } => Fill::Radial {
-                center: *radial,
-                stops: stops(s),
-            },
-            FillSpec::Image {
-                image,
-                slice,
-                scale,
-            } => match self.theme.svg(image) {
-                Some(svg) => Fill::Svg {
-                    image: svg,
-                    slice: *slice,
-                    px_per_unit: self.scale,
-                },
-                None => Fill::Image {
-                    pixmap: self.theme.image(image)?,
-                    slice: *slice,
-                    pixels_per_px: scale / self.scale,
-                },
-            },
-        })
+        resolve_fill(self.theme, self.scale, fill, |color| self.color(color, ctx))
     }
 
     /// 表格的格子（已放好行列）与列数。
@@ -169,8 +138,14 @@ impl Builder<'_> {
             };
             for (i, row) in rows.iter().enumerate() {
                 let row_ctx = ctx.with_row(row, i, rows.len());
+                // 倒着排：第一个候选放进最后一行
+                let line = if ctx.frame.reversed {
+                    rows.len() - i
+                } else {
+                    i + 1
+                };
                 let grid_row = Line {
-                    start: GridPlacement::from_line_index(i as i16 + 1),
+                    start: GridPlacement::from_line_index(line as i16),
                     end: GridPlacement::AUTO,
                 };
                 let mut column = 0;
@@ -206,5 +181,75 @@ impl Builder<'_> {
             }
         }
         Ok((cells, columns))
+    }
+}
+
+/// 填充写法 → 画法：颜色交给 `color` 解析，图片从主题素材取（没有就不画；SVG 不管 `scale`，它的单位就是点）。
+pub(in crate::renderer) fn resolve_fill(
+    theme: &Theme,
+    scale: f32,
+    fill: &FillSpec,
+    color: impl Fn(&ColorSpec) -> Color,
+) -> Option<Fill> {
+    let stops = |stops: &[StopSpec]| -> Vec<(Color, f32)> {
+        let last = stops.len().saturating_sub(1).max(1) as f32;
+        stops
+            .iter()
+            .enumerate()
+            .map(|(i, stop)| match stop {
+                StopSpec::At(spec, position) => (color(spec), *position),
+                StopSpec::Even(spec) => (color(spec), i as f32 / last),
+            })
+            .collect()
+    };
+    Some(match fill.for_appearance(theme.is_dark()) {
+        FillSpec::Color(spec) => Fill::Solid(color(spec)),
+        FillSpec::Linear { linear, stops: s } => Fill::Linear {
+            angle: *linear,
+            stops: stops(s),
+        },
+        FillSpec::Radial { radial, stops: s } => Fill::Radial {
+            center: *radial,
+            stops: stops(s),
+        },
+        FillSpec::Image {
+            image,
+            slice,
+            scale: image_scale,
+            repeat,
+        } => {
+            // 平铺不写切边时整张图当中间那块铺
+            let slice = match (slice, repeat) {
+                (Some(edges), _) => Some(NineSlice {
+                    edges: *edges,
+                    repeat: slice_repeat(*repeat),
+                }),
+                (None, RepeatSpec::Round) => Some(NineSlice {
+                    edges: [0.0; 4],
+                    repeat: SliceRepeat::Round,
+                }),
+                (None, RepeatSpec::Stretch) => None,
+            };
+            match theme.svg(image) {
+                Some(svg) => Fill::Svg {
+                    image: svg,
+                    slice,
+                    px_per_unit: scale,
+                },
+                None => Fill::Image {
+                    pixmap: theme.image(image)?,
+                    slice,
+                    pixels_per_px: image_scale / scale,
+                },
+            }
+        }
+        FillSpec::Adaptive { .. } => unreachable!("for_appearance resolves adaptive fills"),
+    })
+}
+
+fn slice_repeat(repeat: RepeatSpec) -> SliceRepeat {
+    match repeat {
+        RepeatSpec::Stretch => SliceRepeat::Stretch,
+        RepeatSpec::Round => SliceRepeat::Round,
     }
 }

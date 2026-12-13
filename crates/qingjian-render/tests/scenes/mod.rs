@@ -1,12 +1,13 @@
 //! 样例帧：离线预览（`examples/preview.rs`）与快照测试（`tests/snapshots.rs`）共用。
 //! 前几个与真机上敲同样拼音看到的候选窗对照，内容要和引擎当时给的一致（人工从截图抄）。
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
-pub use qingjian_render::sample::{annotated, nihao, nihao_with_sentence};
+pub use qingjian_render::sample::{
+    annotated, nihao, nihao_with_sentence, panel, status_cells, xiaohe_after_zh, xiaohe_idle,
+};
 use qingjian_render::{
-    Frame, Keyboard, Keycap, KeycapState, Layout, Mode, Preedit, PreeditSegment, PreeditStyle,
-    Root, Row, StatusCell, Tone,
+    Frame, Keyboard, Keycap, Layout, Mode, Preedit, PreeditSegment, PreeditStyle, Root, Row, Tone,
 };
 
 /// 候选窗样例：名字、帧、排布。
@@ -34,90 +35,18 @@ pub fn candidate_scenes() -> Vec<(&'static str, Frame, Layout)> {
     ]
 }
 
-/// Windows 悬浮状态条的三格。
-pub fn status_cells() -> Vec<StatusCell> {
-    vec![
-        StatusCell::text("中 · 小鹤", true),
-        StatusCell::text("，。", true),
-        StatusCell::Gear,
-    ]
-}
-
-/// 键、翘舌声母、韵母。
-type XiaoheKey = (char, Option<&'static str>, &'static [&'static str]);
-
-/// 小鹤双拼的键位：键、翘舌声母、韵母（从 `qingjian_core::shuangpin::KeyHint` 抄）。
-const XIAOHE: [&[XiaoheKey]; 3] = [
-    &[
-        ('q', None, &["iu"]),
-        ('w', None, &["ei"]),
-        ('e', None, &["e"]),
-        ('r', None, &["uan"]),
-        ('t', None, &["üe", "ue"]),
-        ('y', None, &["un"]),
-        ('u', Some("sh"), &["u"]),
-        ('i', Some("ch"), &["i"]),
-        ('o', None, &["uo", "o"]),
-        ('p', None, &["ie"]),
-    ],
-    &[
-        ('a', None, &["a"]),
-        ('s', None, &["iong", "ong"]),
-        ('d', None, &["ai"]),
-        ('f', None, &["en"]),
-        ('g', None, &["eng"]),
-        ('h', None, &["ang"]),
-        ('j', None, &["an"]),
-        ('k', None, &["ing", "uai"]),
-        ('l', None, &["iang", "uang"]),
-    ],
-    &[
-        ('z', None, &["ou"]),
-        ('x', None, &["ia", "ua"]),
-        ('c', None, &["ao"]),
-        ('v', Some("zh"), &["ui", "ü"]),
-        ('b', None, &["in"]),
-        ('n', None, &["iao"]),
-        ('m', None, &["ian"]),
-    ],
-];
-
-/// 小鹤敲了 `v`（zh）之后各键拼成的音节；不在表里的键拼不出。
-const XIAOHE_AFTER_V: [(char, &str); 20] = [
-    ('w', "zhei"),
-    ('e', "zhe"),
-    ('r', "zhuan"),
-    ('y', "zhun"),
-    ('u', "zhu"),
-    ('i', "zhi"),
-    ('o', "zhuo"),
-    ('a', "zha"),
-    ('s', "zhong"),
-    ('d', "zhai"),
-    ('f', "zhen"),
-    ('g', "zheng"),
-    ('h', "zhang"),
-    ('j', "zhan"),
-    ('k', "zhuai"),
-    ('l', "zhuang"),
-    ('z', "zhou"),
-    ('x', "zhua"),
-    ('c', "zhao"),
-    ('v', "zhui"),
-];
-
 /// 键位提示样例：空闲的整张表，与敲了 zh 之后。
 pub fn keyboard_scenes() -> Vec<(&'static str, Keyboard)> {
     vec![
-        ("keyboard-idle", xiaohe(None)),
-        ("keyboard-zh", xiaohe(Some(&XIAOHE_AFTER_V))),
+        ("keyboard-idle", xiaohe_idle()),
+        ("keyboard-zh", xiaohe_after_zh()),
         ("keyboard-wubi", wubi()),
     ]
 }
 
-/// 86 版五笔字根图，读随包的字形表（`assets/schemes/wubi86/roots86-glyphs.tsv`）。
+/// 86 版五笔字根图，读随包的字形表（`crates/qingjian-core/data/roots86-glyphs.tsv`）。
 fn wubi() -> Keyboard {
-    const TABLE: &str = include_str!("../../../../assets/schemes/wubi86/roots86-glyphs.tsv");
+    const TABLE: &str = include_str!("../../../qingjian-core/data/roots86-glyphs.tsv");
     let mut keys: Vec<(char, Keycap)> = Vec::new();
     for line in TABLE.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -159,36 +88,10 @@ fn wubi() -> Keyboard {
                 .collect()
         })
         .collect();
-    Keyboard { rows }
-}
-
-fn xiaohe(next: Option<&[(char, &str)]>) -> Keyboard {
-    let rows = XIAOHE
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|(key, corner, finals)| {
-                    let state = match next {
-                        None => KeycapState::Normal,
-                        Some(next) => next
-                            .iter()
-                            .find(|(k, _)| k == key)
-                            .map_or(KeycapState::Dimmed, |(_, syllable)| {
-                                KeycapState::Next((*syllable).to_owned())
-                            }),
-                    };
-                    Keycap {
-                        label: key.to_ascii_uppercase().to_string(),
-                        corner: corner.map(str::to_owned),
-                        lines: finals.iter().map(|f| (*f).to_owned()).collect(),
-                        state,
-                        roots: Vec::new(),
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Keyboard { rows }
+    Keyboard {
+        rows,
+        locale: String::new(),
+    }
 }
 
 /// 带云联想的一页：整句补全与云端词各带云朵。
@@ -254,9 +157,14 @@ pub fn corrected_japanese() -> Frame {
         next_page: false,
         sentence: None,
         status: Some("已删除「开放」".to_owned()),
-        mode: Mode::default(),
+        mode: Mode {
+            input: "中".to_owned(),
+            ..Mode::default()
+        },
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
+        keep_annotation_line: false,
     }
 }
 
@@ -271,9 +179,14 @@ pub fn probe() -> Frame {
         next_page: false,
         sentence: None,
         status: None,
-        mode: Mode::default(),
+        mode: Mode {
+            input: "中".to_owned(),
+            ..Mode::default()
+        },
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
+        keep_annotation_line: false,
     }
 }
 
@@ -318,9 +231,14 @@ pub fn aux_code() -> Frame {
         next_page: false,
         sentence: None,
         status: None,
-        mode: Mode::default(),
+        mode: Mode {
+            input: "中".to_owned(),
+            ..Mode::default()
+        },
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
+        keep_annotation_line: false,
     }
 }
 
@@ -347,9 +265,14 @@ pub fn short() -> Frame {
         next_page: false,
         sentence: None,
         status: None,
-        mode: Mode::default(),
+        mode: Mode {
+            input: "中".to_owned(),
+            ..Mode::default()
+        },
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
+        keep_annotation_line: false,
     }
 }
 
@@ -391,8 +314,13 @@ pub fn matrix() -> Frame {
         next_page: true,
         sentence: None,
         status: None,
-        mode: Mode::default(),
+        mode: Mode {
+            input: "中".to_owned(),
+            ..Mode::default()
+        },
         columns: 5,
         column_ems: vec![1.0; 5],
+        reversed: false,
+        keep_annotation_line: false,
     }
 }

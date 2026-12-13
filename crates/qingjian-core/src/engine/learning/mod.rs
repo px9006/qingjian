@@ -2,10 +2,10 @@
 
 use std::time::Instant;
 
-use super::Engine;
 use super::input_log::{CommitEntry, InputLogEntry, InputLogger, InputSource, LOGGED_CANDIDATES};
 use super::statistics::Usage;
 use super::vocabulary::{Encounter, FRESH_UNTIL, VocabularySummary};
+use super::{Engine, SENTENCE_WORD_MAX_CHARS};
 use crate::candidate::{Candidate, CandidateKind, Language, Translation};
 use crate::sentence;
 
@@ -154,7 +154,7 @@ impl Engine {
         }
         let mut usage = Usage::of_text(text);
         usage.words = match source {
-            InputSource::Word | InputSource::Cloud => 1,
+            InputSource::Word | InputSource::Cloud | InputSource::FollowUp => 1,
             InputSource::Sentence | InputSource::CloudSentence | InputSource::Voice => {
                 sentence::segment_text(text, &*self.language_model).map_or(usage.hanzi, |clauses| {
                     clauses.iter().map(|words| words.len() as u64).sum()
@@ -171,8 +171,11 @@ impl Engine {
             usage.english_words = 0;
         }
         let (keys, typing_ms, edited) = self.typing.take(Instant::now());
-        // 原样上屏与语音不是从候选里选的：不算选词，也不计键数与时长
-        if !matches!(source, InputSource::Raw | InputSource::Voice) {
+        // 原样上屏、语音与联想词没有对应的敲键：不算选词，也不计键数与时长
+        if !matches!(
+            source,
+            InputSource::Raw | InputSource::Voice | InputSource::FollowUp
+        ) {
             let first = self
                 .last_query
                 .borrow()
@@ -194,37 +197,44 @@ impl Engine {
 
     /// 往输入日志记一次上屏。`keys` 是这次消耗掉的原始键，`index` 从上一次查询的候选里找。
     /// 攒着的直通字符先写出去（顺序要对）；这段组句里退格过且最终键串变了，紧跟着记一条 `retype`。
+    ///
+    /// 参数位置上用过 `cb` 的快捷上屏不记：内容是剪贴板里的，不是用户打的字，记下来等于把
+    /// 剪贴板（可能是密码、聊天记录）抄进 `input-log.jsonl`。序号照旧往前走，撤销条目的 `of` 不断。
     pub(super) fn log_commit(&mut self, keys: &str, text: &str, source: InputSource) -> u64 {
         self.record_exposures();
         self.flush_passthrough();
         self.log_sequence += 1;
         let snapshot = self.last_query.borrow().clone().unwrap_or_default();
+        // 剪贴板带来的上屏不进日志：内容是用户复制的，不是打的字。序号照旧往前走。
+        let from_clipboard = snapshot.clipboard && source == InputSource::Shortcut;
         let index = snapshot.candidates.iter().position(|c| c == text);
         let ms = self
             .composition_started
             .map_or(0, |started| started.elapsed().as_millis() as u64);
-        self.logger.record(InputLogEntry::Commit(CommitEntry {
-            id: self.log_sequence,
-            scope: snapshot.scope,
-            keys: keys.to_owned(),
-            pinyin: snapshot.pinyin,
-            corrected: snapshot.corrected,
-            text: text.to_owned(),
-            source,
-            index,
-            top: snapshot
-                .candidates
-                .into_iter()
-                .take(LOGGED_CANDIDATES)
-                .collect(),
-            scheme: self.scheme_key(),
-            english: self.english_mode,
-            rescored: snapshot.rescored,
-            choice: snapshot.choice,
-            app: self.application.clone(),
-            pages: self.page_turns,
-            ms,
-        }));
+        if !from_clipboard {
+            self.logger.record(InputLogEntry::Commit(CommitEntry {
+                id: self.log_sequence,
+                scope: snapshot.scope,
+                keys: keys.to_owned(),
+                pinyin: snapshot.pinyin,
+                corrected: snapshot.corrected,
+                text: text.to_owned(),
+                source,
+                index,
+                top: snapshot
+                    .candidates
+                    .into_iter()
+                    .take(LOGGED_CANDIDATES)
+                    .collect(),
+                scheme: self.scheme_key(),
+                english: self.english_mode,
+                rescored: snapshot.rescored,
+                choice: snapshot.choice,
+                app: self.application.clone(),
+                pages: self.page_turns,
+                ms,
+            }));
+        }
         self.committed_since_break = true;
         self.page_turns = 0;
         if let Some(before) = self.retype_snapshot.take() {
@@ -240,8 +250,9 @@ impl Engine {
         self.log_sequence
     }
 
-    /// 用户要求删掉一个候选（修饰键 + 数字）：中文词与云端词交给 Learner 删用户词、清学习；英文词删个人英文词；
-    /// 整句、快捷候选、emoji 没什么可删。删完缓存作废，它也不再当下一个词的上文。
+    /// 用户要求删掉一个候选（修饰键 + 数字）：中文词、云端词与整句交给 Learner 删用户词、清学习（整句选过会记进
+    /// 选择记录、合成用户词），不超过 6 字的短整句再清掉它内部相邻两词的转移；
+    /// 英文词删个人英文词；快捷候选、emoji 没什么可删。删完缓存作废，它也不再当下一个词的上文。
     pub fn forget(&mut self, candidate: &Candidate) -> Forgotten {
         // 繁体输出开着时删的是简体那条：用户词与学习记录里存的都是简体
         let restored = self
@@ -252,22 +263,33 @@ impl Engine {
                 ..candidate.clone()
             });
         let candidate = restored.as_ref().unwrap_or(candidate);
-        let forgotten = match candidate.kind {
-            CandidateKind::Chinese | CandidateKind::Code | CandidateKind::Cloud => {
-                self.learner.forget(&candidate.text)
-            }
+        // 短整句跟词抢位置，删它等于说这几个词不该连着出：词序列要在删学习记录之前按当前拼音重算
+        let short_sentence = matches!(
+            candidate.kind,
+            CandidateKind::Sentence | CandidateKind::Generated
+        ) && candidate.text.chars().count() <= SENTENCE_WORD_MAX_CHARS;
+        let words = short_sentence
+            .then(|| self.sentence_words(candidate))
+            .flatten();
+        let mut forgotten = match candidate.kind {
+            CandidateKind::Chinese
+            | CandidateKind::Code
+            | CandidateKind::Cloud
+            | CandidateKind::Sentence
+            | CandidateKind::Generated => self.learner.forget(&candidate.text),
             CandidateKind::English => Forgotten {
                 user_word: self.learner.forget_english(&candidate.text),
                 learning: false,
             },
-            CandidateKind::Sentence
-            | CandidateKind::Shortcut
+            CandidateKind::Shortcut
             | CandidateKind::Custom(_)
             | CandidateKind::Emoji
             | CandidateKind::Kaomoji
-            | CandidateKind::Symbol
-            | CandidateKind::Generated => Forgotten::default(),
+            | CandidateKind::Symbol => Forgotten::default(),
         };
+        for pair in words.iter().flat_map(|words| words.windows(2)) {
+            forgotten.learning |= self.learner.forget_pair(&pair[0].text, &pair[1].text);
+        }
         if !forgotten.is_nothing() {
             self.forget_span_cache();
             *self.correction_cache.borrow_mut() = None;
@@ -275,6 +297,7 @@ impl Engine {
                 self.chain.reset();
             }
             self.recent_commits.retain(|c| c.text != candidate.text);
+            self.recent_picks.forget(&candidate.text);
             tracing::debug!(text = %candidate.text, ?forgotten, "删除候选");
         }
         forgotten
@@ -290,9 +313,11 @@ impl Engine {
         self.translator.flush();
     }
 
-    /// 词库 / 用户词 / 学习数据变了，整句格子候选全部作废。
+    /// 词库 / 用户词 / 学习数据或影响查词的开关（模糊音、辅码）变了，整句格子候选全部作废；
+    /// 留着等知意分数的重排前快照也是按旧格子算的，一并作废。
     pub(super) fn forget_span_cache(&self) {
         self.span_cache.borrow_mut().clear();
+        self.invalidate_choice_snapshot();
     }
 }
 

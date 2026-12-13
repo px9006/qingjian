@@ -4,31 +4,46 @@ use bamboo_slip::taffy::NodeId;
 use bamboo_slip::{Menu, RenderError, Ui};
 use qingjian_core::{TraditionalVariant, learning_languages};
 use qingjian_platform::{
-    EmojiCount, GeneralConfig, KeyHintMode, Scheme, UI_LANGUAGE_DEFAULT, UI_LANGUAGE_SYSTEM,
+    EmojiCount, GeneralConfig, KeyHintMode, Scheme, ThirdInputMethod, UI_LANGUAGE_DEFAULT,
+    UI_LANGUAGE_SYSTEM,
 };
 
-use crate::i18n::{CATALOG, tr};
+use crate::i18n::{CATALOG, tr, tr_args};
+use crate::library::Kind;
 use crate::message::{Message, Popup};
 use crate::support::Feature;
 use crate::view::Page;
 
 const CODE_OFF_KEY: &str = "off";
 
-/// 下拉框的本地名，菜单靠它找位置。
-pub fn anchor(popup: Popup) -> &'static str {
-    match popup {
+/// 下拉框（或「…」按钮）的本地名，菜单靠它找位置。
+pub fn anchor(popup: Popup) -> (&'static str, usize) {
+    let name = match popup {
+        Popup::Entry(kind, index) => {
+            let name = match kind {
+                Kind::Dictionary => "more-dictionary",
+                Kind::CodeWords => "more-code-words",
+                Kind::CodeTable => "more-code-table",
+            };
+            return (name, index);
+        }
+        Popup::Choice(local) => return (local, 0),
         Popup::Font => "font",
         Popup::Scheme => "scheme",
         Popup::Code => "code",
+        Popup::AutoPhraseLength => "auto-phrase-length",
         Popup::LearningLanguage => "learning-language",
         Popup::Traditional => "traditional",
         Popup::Emoji => "emoji",
         Popup::Kaomoji => "kaomoji",
         Popup::Symbols => "symbols",
         Popup::KeyHint => "key-hint",
+        Popup::AuxMode => "aux-mode",
         Popup::AuxScheme => "aux-scheme",
         Popup::UiLanguage => "ui-language",
-    }
+        Popup::ThirdInput => "third-input",
+    };
+    (name, 0)
 }
 
 /// 下拉框还没画过（拿不到位置）时不出。
@@ -88,6 +103,14 @@ pub fn ui_language_options() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// 第三输入法下拉框里的名字。
+pub fn third_input_label(method: ThirdInputMethod) -> &'static str {
+    match method {
+        ThirdInputMethod::Off => tr("third_input.off"),
+        ThirdInputMethod::Vietnamese => tr("third_input.vietnamese"),
+    }
+}
+
 pub fn menu(
     ui: &mut Ui<Message>,
     page: &Page,
@@ -97,21 +120,36 @@ pub fn menu(
     let Some(rect) = ui.rect(ui.key(anchor(popup))) else {
         return Ok(None);
     };
+    if let Popup::Entry(kind, index) = popup {
+        return entry_menu(ui, page, (kind, index), rect, window);
+    }
     let general = &page.settings.config.general;
     let strings = |values: Vec<String>| -> Vec<toml_edit::Value> {
         values.into_iter().map(toml_edit::Value::from).collect()
     };
     let (key, labels, values, selected): (&str, Vec<String>, Vec<toml_edit::Value>, Option<usize>) =
         match popup {
+            Popup::AutoPhraseLength => {
+                let count = page.settings.config.auto_phrase.max_chars.clamp(2, 10);
+                (
+                    "max_chars",
+                    (2..=10)
+                        .map(|n| tr_args("input.phrase_chars", &[("n", &n)]))
+                        .collect(),
+                    (2..=10).map(toml_edit::Value::from).collect(),
+                    Some(count - 2),
+                )
+            }
             Popup::Font => {
                 let families = page.settings.fonts.as_deref().unwrap_or_default();
-                let labels = std::iter::once(tr("common.system_font").to_owned())
+                let labels = std::iter::once(tr("common.follow_theme").to_owned())
                     .chain(families.iter().cloned())
                     .collect();
                 let values: Vec<String> = std::iter::once(String::new())
                     .chain(families.iter().cloned())
                     .collect();
-                let selected = values.iter().position(|value| *value == general.font);
+                let active_font = page.settings.config.active_font();
+                let selected = values.iter().position(|value| value == active_font);
                 ("font", labels, strings(values), selected)
             }
             Popup::Scheme => {
@@ -169,6 +207,21 @@ pub fn menu(
                         .position(|variant| *variant == current),
                 )
             }
+            Popup::AuxMode => {
+                let selected = match general.aux_code_mode() {
+                    qingjian_core::AuxCodeMode::Trigger => 0,
+                    qingjian_core::AuxCodeMode::Direct => 1,
+                };
+                (
+                    "aux_code_mode",
+                    vec![
+                        tr("input.aux_mode_trigger").to_owned(),
+                        tr("input.aux_mode_direct").to_owned(),
+                    ],
+                    strings(vec!["trigger".to_owned(), "direct".to_owned()]),
+                    Some(selected),
+                )
+            }
             Popup::AuxScheme => {
                 let aux = &page.settings.config.aux_code;
                 let options = page.settings.library.aux_options();
@@ -207,6 +260,24 @@ pub fn menu(
                 let selected = values.iter().position(|tag| *tag == ui_language(general));
                 ("ui_language", labels, strings(values), selected)
             }
+            Popup::ThirdInput => (
+                "double_shift_input",
+                ThirdInputMethod::ALL
+                    .iter()
+                    .map(|method| third_input_label(*method).to_owned())
+                    .collect(),
+                strings(
+                    ThirdInputMethod::ALL
+                        .iter()
+                        .map(|method| method.key().to_owned())
+                        .collect(),
+                ),
+                ThirdInputMethod::ALL
+                    .iter()
+                    .position(|method| *method == general.double_shift_input),
+            ),
+            // 上面已经交给 entry_menu；Choice 的菜单在建那一行时建
+            Popup::Entry(..) | Popup::Choice(_) => return Ok(None),
             Popup::Emoji | Popup::Kaomoji | Popup::Symbols => {
                 let (key, count) = match popup {
                     Popup::Emoji => ("emoji", general.emoji),
@@ -224,6 +295,7 @@ pub fn menu(
             }
         };
     let section = match popup {
+        Popup::AutoPhraseLength => "auto_phrase",
         Popup::AuxScheme => "aux_code",
         _ => "general",
     };
@@ -244,7 +316,43 @@ pub fn menu(
             ui,
             &page.theme,
             "menu",
-            move |index| Message::set(section, key, values[index].clone()),
+            move |index| {
+                if popup == Popup::Font {
+                    Message::SetThemeFont(values[index].as_str().unwrap_or_default().to_owned())
+                } else {
+                    Message::set(section, key, values[index].clone())
+                }
+            },
+            Message::CloseMenu,
+        )
+        .map(Some)
+}
+
+/// 导入的词库、码表那一行「…」的菜单：词库能导出，都能移除。从按钮下面往下开（没有选中项）。
+fn entry_menu(
+    ui: &mut Ui<Message>,
+    page: &Page,
+    (kind, index): (Kind, usize),
+    rect: (f32, f32, f32, f32),
+    window: (f32, f32),
+) -> Result<Option<NodeId>, RenderError> {
+    let Some(entry) = page.settings.library.imported(kind).get(index) else {
+        return Ok(None);
+    };
+    let mut items = Vec::new();
+    let mut messages = Vec::new();
+    if kind == Kind::Dictionary {
+        items.push(tr("lists.export"));
+        messages.push(Message::ExportDict(entry.stem.clone()));
+    }
+    items.push(tr("lists.remove"));
+    messages.push(Message::Remove(kind, entry.stem.clone()));
+    Menu::new(&items, None, rect, window)
+        .build(
+            ui,
+            &page.theme,
+            "menu",
+            move |index| messages[index].clone(),
             Message::CloseMenu,
         )
         .map(Some)

@@ -22,14 +22,23 @@ mod candidate_editor;
 mod click;
 mod command;
 mod commit;
+mod digits;
 mod display;
+mod enter_translation;
 mod navigation;
+mod pairing;
 mod panel;
 mod text;
 mod trace;
 mod translate;
+mod vietnamese;
 
-pub use click::{click, menu_items, menu_pick, panel_mouse};
+use digits::{digit_key, digit_offset};
+
+pub use click::{
+    click, commit_pending_after_switch, menu_items, menu_pick, panel_mouse,
+    panel_translation_changed,
+};
 
 define_class!(
     // SAFETY:
@@ -64,6 +73,12 @@ define_class!(
         fn handle_event(&self, event: Option<&NSEvent>, client: Option<&AnyObject>) -> bool {
             match (event, client) {
                 (Some(event), Some(client)) => {
+                    // 只在真正按下键时更新活跃会话：跨应用 Cmd+Tab 切换时，旧应用常在新应用
+                    // `activateServer:` 之后才收到滞后的修饰键变化（FlagsChanged），
+                    // 若在这里覆写 ACTIVE，随后到达的旧应用 `deactivateServer:` 会误判为当前会话。
+                    if event.r#type() == NSEventType::KeyDown {
+                        self.note_event_controller();
+                    }
                     let client = TextClient::new(client);
                     // panic 拦下后把缓冲区原样上屏，这个按键交还给应用
                     catch_panic("handleEvent", || {
@@ -83,7 +98,7 @@ define_class!(
         }
 
         /// 声明要收的事件种类。父类缺省只回 `NSKeyDownMask`（Apple 文档原文），所以修饰键事件一直收不到，
-        /// Shift 的按下 / 抬起只能靠轮询采样（见 `host/mode/switch.rs`）；补上 flagsChanged 才有精确边沿。
+        /// Shift 的按下 / 抬起只能靠轮询采样（见 `host/mode/switch`）；补上 flagsChanged 才有精确边沿。
         #[unsafe(method(recognizedEvents:))]
         fn recognized_events(&self, _sender: Option<&AnyObject>) -> NSUInteger {
             (NSEventMask::KeyDown.0 | NSEventMask::FlagsChanged.0) as NSUInteger
@@ -95,6 +110,7 @@ define_class!(
             let client = client.map(TextClient::new);
             let done = catch_panic("commitComposition", || {
                 if let Some(client) = client {
+                    self.commit_vietnamese(client);
                     self.commit_raw(client);
                 }
                 self.end_trace("commit-request", true);
@@ -125,16 +141,19 @@ define_class!(
                 // 用户要往 [apps] 里加应用时，从这条日志抄 bundle identifier；排查应用兼容问题也靠它，所以缺省级别就记
                 let bundle = sender.and_then(|s| TextClient::new(s).bundle_identifier());
                 if let Some(bundle) = &bundle {
-                    tracing::info!(%bundle, "当前应用");
+                    tracing::info!(%bundle, "active application");
                 }
                 host::with(|h| {
-                    h.engine.set_application(bundle);
+                    h.engine.set_application(bundle.clone());
                     h.engine.enter_input_box();
                     h.refresh_text_replacements();
                     h.reload_config_if_changed();
                     h.mode_switch.reset();
+                    h.activate_app_mode(bundle.as_deref());
                     let english = h.english_mode();
-                    h.indicator.activate(english);
+                    let vietnamese = h.vietnamese_mode();
+                    h.indicator.activate(english, vietnamese);
+                    h.sync_osd_mode_baseline();
                     h.watch.start();
                 });
             });
@@ -163,11 +182,27 @@ define_class!(
 
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, sender: Option<&AnyObject>) {
-            tracing::info!("deactivateServer");
-            self.clear_active();
             let client = sender.map(TextClient::new);
+            let is_current = self.clear_active();
+            // 被莫名切回 ABC 时靠这一行查：切到了谁、在哪个应用里、是不是密码框
+            tracing::info!(
+                app = client.and_then(|c| c.bundle_identifier()).as_deref().unwrap_or("-"),
+                next_source = crate::app::input_source::current_id().as_deref().unwrap_or("-"),
+                secure_input = crate::imk::secure_input::enabled(),
+                stale = !is_current,
+                "deactivateServer"
+            );
+            // 跨应用切换时，旧会话的 deactivateServer 常比新会话的 activateServer 晚几百毫秒到达；
+            // Controller 本身不存组句缓冲，Host（engine / vietnamese / window / indicator / watch）是进程级单例，
+            // 此时已归新会话所有——不能再调 commit_* / end_trace（否则会把新会话的组句误提交给旧应用），
+            // 也不能收起菜单栏状态项或停定时器。旧会话若有未上屏内容已在失焦前由 IMK `commitComposition:` 提交，
+            // 学习数据落盘由活跃新会话的定时器和后续停用负责。
+            if !is_current {
+                return;
+            }
             let done = catch_panic("deactivateServer", || {
                 if let Some(client) = client {
+                    self.commit_vietnamese(client);
                     self.commit_raw(client);
                 }
                 self.end_trace("focus-out", true);
@@ -210,22 +245,6 @@ const RESCORE_LOOKBACK: usize = 192;
 /// 登录 / 锁屏窗口的 bundle identifier。
 const LOGIN_WINDOW: &str = "com.apple.loginwindow";
 
-/// 数字行与小键盘的键码对应的数字 1–9（ANSI 布局的物理键）。
-fn digit_key(key_code: u16) -> Option<usize> {
-    Some(match key_code {
-        18 | 83 => 1,
-        19 | 84 => 2,
-        20 | 85 => 3,
-        21 | 86 => 4,
-        23 | 87 => 5,
-        22 | 88 => 6,
-        26 | 89 => 7,
-        28 | 91 => 8,
-        25 | 92 => 9,
-        _ => return None,
-    })
-}
-
 impl QingjianInputController {
     /// 登录 / 锁屏窗口：输入源菜单里没有青简，loginwindow 却照样激活它，按键一律交还系统。
     ///
@@ -236,13 +255,21 @@ impl QingjianInputController {
         host::with(|h| h.engine.application() == Some(LOGIN_WINDOW)).unwrap_or(false)
     }
 
-    /// 修饰键事件：Shift 按下 / 抬起交给 [`Host::shift_event`] 判定单击；切到英文时把组句里的拼音原样上屏
+    /// 修饰键事件：Shift 按下 / 抬起交给 `host/mode/switch` 的 `Host::shift_event` 判定单击；切到英文时把组句里的拼音原样上屏
     /// （要借文本客户端，所以放在 Host 借用之外，同定时器那条路）。
-    fn handle_shift_event(&self, event: &NSEvent) {
+    fn handle_shift_event(&self, event: &NSEvent, client: TextClient<'_>) {
         let key = event.keyCode();
+        // 仅在冷启动尚未拿到宿主 bundle id 且当前确为 Shift 键时补查一次，避免每次修饰键
+        // 都做跨进程 IPC，也防止 Cmd+Tab 切应用时旧应用的滞后修饰键覆写新应用模式。
+        if host::Host::is_shift_key(key)
+            && host::with(|h| h.engine.application().is_none()).unwrap_or(false)
+        {
+            self.note_application(&client);
+        }
         let down = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         if host::with(|h| h.shift_event(key, down)).unwrap_or(false) {
             click::commit_raw_after_switch();
+            self.commit_vietnamese(client);
         }
     }
 
@@ -252,7 +279,7 @@ impl QingjianInputController {
         // 是精确边沿。事件本身继续照常交给系统，不吞。
         if event.r#type() == NSEventType::FlagsChanged {
             if !self.in_login_window() {
-                self.handle_shift_event(event);
+                self.handle_shift_event(event, client);
             }
             return false;
         }
@@ -267,14 +294,45 @@ impl QingjianInputController {
             flags.contains(NSEventModifierFlags::Shift),
         );
         let key = event.keyCode();
+        // 自发投递的合成键（成对符号回退光标 / 跳过 / 双删）直接放行给宿主，不触发 break_chain 或 Shift 状态。
+        if crate::imk::synthetic::take_pending_key(key) {
+            return false;
+        }
         let pressed = Modifiers {
             option,
             shift,
             control,
             command,
         };
-        // 任一普通键按下都作废待定的「单击 Shift」（Shift + 字母不该被当成单击）
-        host::with(|h| h.note_key(key));
+        // 第一下 Shift 还在等双击时用户已开始打字：先落实单击并清理切换前的 composition，
+        // 再按新模式处理当前键。
+        if host::with(|h| h.note_key(key)).unwrap_or(false) {
+            self.commit_vietnamese(client);
+            self.commit_raw(client);
+        }
+        // 独立输入法也复用候选译词快捷键。必须放在语言专用分派之前，否则越南语看到 Command / Control
+        // 会先结束整段并把事件交给应用，Command+1 永远到不了共同快捷键。
+        let independent_composing = host::with(|h| {
+            h.vietnamese_mode() && !h.vietnamese.is_empty() && !h.session.layout.is_empty()
+        })
+        .unwrap_or(false);
+        if independent_composing
+            && !pressed.is_empty()
+            && let Some(digit) = digit_key(key)
+        {
+            let (first, second) = host::with(|h| h.translation_keys).unwrap_or_default();
+            if pressed == first {
+                tracing::info!(digit, sense = 0, "独立输入法译词快捷键命中");
+                return self.handle_translation_key(digit, 0, client);
+            }
+            if pressed == second {
+                tracing::info!(digit, sense = 1, "独立输入法译词快捷键命中");
+                return self.handle_translation_key(digit, 1, client);
+            }
+        }
+        if host::with(|h| h.vietnamese_mode()).unwrap_or(false) {
+            return self.handle_vietnamese_event(event, client);
+        }
         // 提示在显示：敲任何键先收掉，键照常处理
         host::with(|h| h.clear_notice());
         // 候选右键菜单开着：Esc 只关菜单、不清输入；别的键关菜单后照常处理
@@ -294,14 +352,18 @@ impl QingjianInputController {
         {
             return consumed;
         }
-        // 高亮还在第一个时按 ↑ 打开符号面板；长按连发的不算，免得往回翻过头弹出来。
-        // 方向键分两区时（arrows::route）候选里的 ↑ 是回拼音行，要在拼音行里再按一次 ↑
-        if key == 126
-            && pressed.is_empty()
+        // 高亮还在第一个时按背离候选方向的方向键打开符号面板（正排按 ↑，光标上方倒排时 1 在最底改按 ↓）；
+        // 长按连发的不算，免得往回翻过头弹出来。方向键分两区时（arrows::route）候选里的 ↑ 是回拼音行，要在拼音行里再按一次 ↑。
+        if pressed.is_empty()
             && !event.isARepeat()
             && host::with(|h| {
                 !h.engine.composition().is_empty()
-                    && (!h.two_area_arrows() || h.session.focus == Focus::Pinyin)
+                    && is_panel_trigger_key(
+                        key,
+                        h.candidates_reversed(),
+                        h.two_area_arrows(),
+                        h.session.focus,
+                    )
             })
             .unwrap_or(false)
             && self.open_panel(client)
@@ -312,6 +374,14 @@ impl QingjianInputController {
         let typed = event
             .charactersIgnoringModifiers()
             .map(|c| c.to_string().to_ascii_lowercase());
+        // 翻译组快捷键（不在组句中）：打开符号面板停在翻译组
+        let translate_panel = host::with(|h| h.translate_panel_keys).unwrap_or_default();
+        if pressed == translate_panel.modifiers
+            && typed.as_deref().and_then(|t| t.chars().next()) == Some(translate_panel.key)
+            && host::with(|h| h.engine.composition().is_empty()).unwrap_or(false)
+        {
+            return self.open_translate_panel(client);
+        }
         let combo = host::with(|h| h.translate_keys).unwrap_or_default();
         if pressed == combo.modifiers
             && typed.as_deref().and_then(|t| t.chars().next()) == Some(combo.key)
@@ -345,6 +415,26 @@ impl QingjianInputController {
         // 以前在这里被截走后原样还给应用，全角转换就没机会做了。
         // 表达式模式（`v2^3`）里 ⇧+数字打的是 `^ * ( )`，不当快捷键
         let composing = host::with(|h| !h.engine.composition().is_empty()).unwrap_or(false);
+        // 按词跳快捷键（`[shortcut] next_word`，缺省 ⌃V）：只在组句时拿走；首选是整句时定住第一个词，
+        // 跳不动也吃掉，避免组句中误触发应用快捷键。
+        if composing
+            && let Some(combo) = host::with(|h| h.next_word_keys).flatten()
+            && pressed == combo.modifiers
+            && typed.as_deref().and_then(|t| t.chars().next()) == Some(combo.key)
+        {
+            let committed = host::with(|h| {
+                let lead = h.session.candidate(0)?;
+                h.engine.hold_next_word(&lead)
+            })
+            .flatten();
+            if let Some(text) = committed {
+                if !text.is_empty() {
+                    client.insert_text(&text);
+                }
+                self.refresh(client);
+            }
+            return true;
+        }
         let expression = composing && host::with(|h| h.engine.expression_mode()).unwrap_or(false);
         if composing
             && !expression
@@ -392,6 +482,21 @@ impl QingjianInputController {
             }
             return true;
         }
+        if self.try_enter_translation(key, pressed, client) {
+            return true;
+        }
+        // 注音模式 Shift+Return 上屏原始注音符号（`ㄋㄧˇ`），普通 Return 上屏高亮候选（对齐 Windows / Linux）。
+        if composing
+            && shift
+            && !command
+            && !control
+            && !option
+            && matches!(key, 36 | 76)
+            && host::with(|h| h.engine.is_zhuyin_mode()).unwrap_or(false)
+        {
+            self.commit_raw(client);
+            return true;
+        }
         let selector = match key {
             36 | 76 => Some(sel!(insertNewline:)),
             48 if shift => Some(sel!(insertBacktab:)),
@@ -416,14 +521,105 @@ impl QingjianInputController {
             _ => None,
         };
         if let Some(selector) = selector {
-            return self.handle_command(selector, client);
+            return self.handle_command(selector, event.isARepeat(), client);
+        }
+        // 按音节首字母跳光标（`[shortcut] syllable_jump`，缺省开）：只在组句中且未命中上方显式快捷键时生效；
+        // 没匹配到对应音节时交还应用。
+        if composing
+            && pressed == Modifiers::CONTROL
+            && let Some(letter) = typed
+                .as_deref()
+                .and_then(|t| t.chars().next())
+                .filter(|c| c.is_ascii_lowercase())
+            && host::with(|h| h.syllable_jump && h.engine.move_cursor_to_syllable(letter))
+                .unwrap_or(false)
+        {
+            self.refresh(client);
+            return true;
+        }
+        // 大千注音下按纯 Ctrl + `, . ; / ' -` 直接输入标点（原键位被注音韵母占用，#397）。
+        if pressed == Modifiers::CONTROL
+            && let Some(ch) = typed.as_deref().and_then(|t| t.chars().next())
+            && let Some(mark) = host::with(|h| {
+                (!h.english_mode() && h.engine.is_zhuyin_mode())
+                    .then(|| {
+                        qingjian_core::zhuyin::punctuation_for(
+                            ch,
+                            h.engine.full_width_punctuation(),
+                        )
+                    })
+                    .flatten()
+            })
+            .flatten()
+        {
+            if composing {
+                self.commit_highlighted_then(client);
+            }
+            client.insert_text(mark);
+            host::with(|h| {
+                if let Some(first) = mark.chars().next() {
+                    h.engine.note_passthrough(first);
+                }
+            });
+            return true;
         }
         if command || control {
             return false;
         }
+        let keypad = is_keypad_key(key);
         match event.characters() {
-            Some(text) if !text.is_empty() => self.handle_text(&text.to_string(), client),
+            Some(text) if !text.is_empty() => self.handle_text(&text.to_string(), keypad, client),
             _ => false,
         }
+    }
+}
+
+/// macOS 小键盘键码（数字 `0`–`9` 与 `. * + / - =`）：注音模式下不吃成音节键（#397）。
+fn is_keypad_key(key: u16) -> bool {
+    matches!(key, 65 | 67 | 69 | 75 | 78 | 81 | 82..=89 | 91 | 92)
+}
+
+/// 组句中高亮还在第一个时，哪一个方向键拿来打开符号面板（126 为 ↑，125 为 ↓）。
+fn is_panel_trigger_key(
+    key: u16,
+    candidates_reversed: bool,
+    two_area_arrows: bool,
+    focus: Focus,
+) -> bool {
+    if candidates_reversed {
+        key == 125
+    } else {
+        key == 126 && (!two_area_arrows || focus == Focus::Pinyin)
+    }
+}
+
+/// 竖排候选窗里 `↓` / `↑` 对应的逻辑步长：光标上方倒着排时（1 在最底）方向翻转。
+pub(super) fn vertical_arrow_step(down: bool, candidates_reversed: bool) -> isize {
+    match (down, candidates_reversed) {
+        (true, false) | (false, true) => 1,
+        (true, true) | (false, false) => -1,
+    }
+}
+
+#[cfg(test)]
+mod reversed_arrow_tests {
+    use super::{Focus, is_panel_trigger_key, vertical_arrow_step};
+
+    #[test]
+    fn normal_order_opens_panel_on_up_and_steps_down_forward() {
+        assert!(is_panel_trigger_key(126, false, false, Focus::Candidates));
+        assert!(!is_panel_trigger_key(125, false, false, Focus::Candidates));
+        assert!(!is_panel_trigger_key(126, false, true, Focus::Candidates));
+        assert!(is_panel_trigger_key(126, false, true, Focus::Pinyin));
+        assert_eq!(vertical_arrow_step(true, false), 1);
+        assert_eq!(vertical_arrow_step(false, false), -1);
+    }
+
+    #[test]
+    fn reversed_order_opens_panel_on_down_and_flips_arrow_steps() {
+        assert!(is_panel_trigger_key(125, true, false, Focus::Candidates));
+        assert!(!is_panel_trigger_key(126, true, false, Focus::Candidates));
+        assert_eq!(vertical_arrow_step(true, true), -1);
+        assert_eq!(vertical_arrow_step(false, true), 1);
     }
 }

@@ -1,13 +1,13 @@
-//! TSV → `.qj`：解析成内存结构后原样落盘，加上元数据；`model` 是三件套目录 → `.qjm`，
+//! TSV → `.qj`：解析成内存结构后原样落盘，加上元数据；`model` 是三件套目录 → `.qjm`，`trigram` 是 `.ngram` → `.qjm`，
 //! `codes` 是唯一带计算的一种（笔画表 + 词库 → 码表，见 `codes` 模块）。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use qingjian_core::Language;
-use qingjian_dictionary::Dictionary;
+use qingjian_dictionary::{CodeTable, Dictionary, WordList};
 use qingjian_format::Metadata;
-use qingjian_lm::BigramModel;
+use qingjian_lm::TrigramModel;
 use qingjian_translate::Glossary;
 
 use crate::args::PackKind;
@@ -20,13 +20,13 @@ const CODES_NAME: &str = "笔画";
 /// 许可：CNS11643 筆順資料开放数据「政府資料開放授權條款第 1 版 / OFL-1.1」二选一，取 OFL-1.1。
 const CODES_LICENSE: &str = "OFL-1.1";
 
-/// 署名：与 `assets/stroke/README.md` 的「随包时的许可合规」一致。
+/// 署名：与 `../qingjian-dicts/official/upstream/stroke/README.md` 的「随包时的许可合规」一致。
 const CODES_ATTRIBUTION: &str = "CNS11643 全字庫筆順資料（數位發展部）";
 
 /// 来源：全字庫开放数据的数据集页。
 const CODES_SOURCE: &str = "https://data.gov.tw/dataset/5961";
 
-/// `pack codes` 的三个路径（别的种类不给）。都不给时都从 `out_dir` 里找。
+/// `pack codes` 的三个路径（`model`、`wordlist`、`pronunciations`、`codetable` 只用 `output`）。都不给时都从 `out_dir` 里找。
 #[derive(Debug, Default)]
 pub struct CodePaths<'a> {
     /// 笔画表（`stroke` 子命令的产物）。
@@ -84,32 +84,51 @@ pub fn pack(
             dictionary.write_qj(&out, &metadata)?;
             report(&out, dictionary.len(), started);
         }
-        PackKind::Lm => {
-            let (unigram, bigram) = match inputs {
-                [unigram, bigram, ..] => (unigram.clone(), bigram.clone()),
-                _ => (
-                    out_dir.join("lm-unigram.tsv"),
-                    out_dir.join("lm-bigram.tsv"),
-                ),
-            };
-            let model = BigramModel::from_paths(&unigram, &bigram)?;
-            let out = out_dir.join("lm.qj");
-            model.write_qj(&out, &metadata)?;
-            report(&out, model.bigram_count(), started);
-        }
         PackKind::Glossary => {
             let language: Language = language.parse().map_err(|_| ConvertError::Format {
                 path: PathBuf::from(language),
                 line: 0,
                 reason: "language must be en / ja / zh / es / de".to_owned(),
             })?;
-            let input = inputs.first().cloned().unwrap_or_else(|| {
-                PathBuf::from("assets/glossary").join(format!("glossary-{}.tsv", language.code()))
-            });
+            let input = inputs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| out_dir.join(format!("glossary-{}.tsv", language.code())));
             let glossary = Glossary::from_path(language, &input)?;
             let out = out_dir.join(format!("glossary-{}.qj", language.code()));
             glossary.write_qj(&out, &metadata)?;
             report(&out, glossary.len(), started);
+        }
+        PackKind::Wordlist | PackKind::Pronunciations | PackKind::Codetable => {
+            let [input] = inputs else {
+                return Err(ConvertError::Format {
+                    path: PathBuf::from("--input"),
+                    line: 0,
+                    reason: format!("{} takes exactly one input TSV", kind.name()),
+                });
+            };
+            let out = paths.output.map(Path::to_path_buf).unwrap_or_else(|| {
+                let stem = input.file_stem().unwrap_or_default();
+                out_dir.join(stem).with_extension("qj")
+            });
+            let entries = match kind {
+                PackKind::Codetable => {
+                    let table = CodeTable::from_path(input)?;
+                    table.write_qj(&out, &metadata)?;
+                    table.len()
+                }
+                PackKind::Pronunciations => {
+                    let table = WordList::pronunciations_from_path(input)?;
+                    table.write_qj(&out, &metadata)?;
+                    table.len()
+                }
+                _ => {
+                    let words = WordList::from_path(input)?;
+                    words.write_qj(&out, &metadata)?;
+                    words.len()
+                }
+            };
+            report(&out, entries, started);
         }
         PackKind::Model => {
             let input = inputs
@@ -126,6 +145,23 @@ pub fn pack(
                 usize::try_from(parameters).unwrap_or(usize::MAX),
                 started,
             );
+        }
+        PackKind::Trigram => {
+            let [input] = inputs else {
+                return Err(ConvertError::Format {
+                    path: PathBuf::from("--input"),
+                    line: 0,
+                    reason: "trigram takes exactly one input .ngram or .qjm file".to_owned(),
+                });
+            };
+            let out = paths.output.map(Path::to_path_buf).unwrap_or_else(|| {
+                let stem = input.file_stem().unwrap_or_default();
+                out_dir.join(stem).with_extension("qjm")
+            });
+            let model = TrigramModel::open(input)?;
+            model.write_qjm(&out, &metadata)?;
+            let total = model.unigram_count() + model.bigram_count() + model.trigram_count();
+            report(&out, total, started);
         }
         PackKind::Codes => {
             let stroke = paths
@@ -178,7 +214,7 @@ fn source_date(path: &Path) -> Option<jiff::civil::Date> {
         .ok()?
         .as_secs();
     let stamp = jiff::Timestamp::from_second(i64::try_from(seconds).ok()?).ok()?;
-    Some(stamp.to_zoned(jiff::tz::TimeZone::system()).date())
+    Some(stamp.to_zoned_datetime(jiff::tz::TimeZone::system()).date())
 }
 
 fn report(out: &Path, entries: usize, started: Instant) {
@@ -190,4 +226,24 @@ fn report(out: &Path, entries: usize, started: Instant) {
         elapsed_ms = started.elapsed().as_millis(),
         "已打包"
     );
+}
+
+/// 每个 `.qj` 压成 `<out_dir>/<主干>.qjz`。
+pub fn qjz(inputs: &[PathBuf], out_dir: &Path) -> Result<(), ConvertError> {
+    std::fs::create_dir_all(out_dir)?;
+    for input in inputs {
+        let stem = input
+            .file_stem()
+            .unwrap_or(input.as_os_str())
+            .to_string_lossy();
+        let output = out_dir.join(format!("{stem}.qjz"));
+        qingjian_format::qjz::compress(input, &output)?;
+        tracing::info!(
+            input = %input.display(),
+            output = %output.display(),
+            bytes = std::fs::metadata(&output)?.len(),
+            "compressed"
+        );
+    }
+    Ok(())
 }

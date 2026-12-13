@@ -1,15 +1,26 @@
 //! Engine 的测试：共用的样例词库、辅助函数与 mock 在这里，用例按主题分文件。
 
+mod auto_phrase;
+mod auto_word;
 mod aux_code;
+mod base_words;
+mod blocked;
 mod candidate_menu;
+mod caret;
 mod chaizi;
 mod cloud;
 mod code;
+mod contacts;
+mod context_order;
 mod correction;
 mod custom;
+mod direct_aux;
 mod email;
 mod emoji;
 mod english;
+mod follow_up;
+mod fourteen_key;
+mod fuzzy;
 mod general;
 mod generated;
 mod held;
@@ -17,12 +28,15 @@ mod learning;
 mod lookup;
 mod nine_key;
 mod p2c_placement;
+mod pairing;
 mod panel;
+mod panel_translate;
 mod polyphone;
 mod privacy;
 mod raw;
 mod reading;
 mod shuangpin;
+mod single_chars;
 mod spacing;
 mod spelling;
 mod traditional;
@@ -38,6 +52,8 @@ use std::sync::{Arc, Mutex};
 use super::*;
 
 use crate::candidate::{Candidate, CandidateKind, PartOfSpeech, Sense, Translation};
+use crate::engine::keys::{choice_key, looks_like_english_word};
+use crate::parser::ParseError;
 use crate::shuangpin::Scheme;
 
 const SAMPLE: &str = "开发\tkai fa\t9000\n开发者\tkai fa zhe\t3000\n开饭\tkai fan\t800\n开放\tkai fang\t20000\n西安\txi an\t4000\n先\txian\t10000\n下\txia\t8000\n想\txiang\t9000\n开\tkai\t20000\n咖啡\tka fei\t5000\n不\tbu\t1000\n";
@@ -66,6 +82,25 @@ fn xiaohe() -> Engine {
     let mut engine = engine();
     engine.set_shuangpin(Some(Scheme::Xiaohe));
     engine
+}
+
+/// 在一个用例里打开零声母简写，离开作用域自动关回去。
+///
+/// 开关是线程本地的（见 `parser::set_zero_initial_abbreviation`），用 `engine()` 造出来的引擎
+/// 都读同一个线程上的值 —— 忘了关就会漏给同一线程后面的用例。
+struct Abbreviation;
+
+impl Abbreviation {
+    fn on() -> Self {
+        crate::parser::set_zero_initial_abbreviation(true);
+        Self
+    }
+}
+
+impl Drop for Abbreviation {
+    fn drop(&mut self) {
+        crate::parser::set_zero_initial_abbreviation(false);
+    }
 }
 
 /// 与 [`Engine::take_raw`] 里的判断一致：原样上屏的串要不要记成英文词。
@@ -171,6 +206,7 @@ impl Translator for FixedTranslator {
                     text: "develop".into(),
                     reading: None,
                     fresh: false,
+                    pronunciation: None,
                 }],
             )
         })
@@ -330,6 +366,17 @@ struct WordLearner {
     choices: HashMap<String, u32>,
 }
 
+impl WordLearner {
+    fn rebuild_words(&mut self) {
+        let tsv: String = self
+            .words
+            .iter()
+            .map(|(t, s)| format!("{t}\t{}\t100\n", s.join(" ")))
+            .collect();
+        self.dictionary = Some(Dictionary::parse(&tsv).unwrap());
+    }
+}
+
 impl Learner for WordLearner {
     fn record(&mut self, _candidate: &Candidate) {}
 
@@ -356,13 +403,20 @@ impl Learner for WordLearner {
 
     fn learn_word(&mut self, text: &str, syllables: &[String]) {
         self.words.push((text.to_owned(), syllables.to_vec()));
-        let tsv: String = self
-            .words
-            .iter()
-            .map(|(t, s)| format!("{t}\t{}\t100\n", s.join(" ")))
-            .collect();
-        self.dictionary = Some(Dictionary::parse(&tsv).unwrap());
+        self.rebuild_words();
         self.shared.lock().unwrap().0.push(text.to_owned());
+    }
+
+    fn forget(&mut self, text: &str) -> Forgotten {
+        let before = self.words.len();
+        self.words.retain(|(t, _)| t != text);
+        self.rebuild_words();
+        let suffix = format!("\t{text}");
+        self.choices.retain(|key, _| !key.ends_with(&suffix));
+        Forgotten {
+            user_word: self.words.len() < before,
+            learning: true,
+        }
     }
 
     fn user_words(&self) -> Option<&Dictionary> {
@@ -381,6 +435,11 @@ impl Learner for WordLearner {
     fn unrecord_transition(&mut self, context: sentence::Context<'_>, word: &str, times: u32) {
         self.ngram.unrecord(context, word, times);
         self.shared.lock().unwrap().1.unrecord(context, word, times);
+    }
+
+    fn forget_pair(&mut self, previous: &str, word: &str) -> bool {
+        self.shared.lock().unwrap().1.forget_pair(previous, word);
+        self.ngram.forget_pair(previous, word) > 0
     }
 
     fn user_ngram(&self) -> Option<&sentence::UserNgram> {

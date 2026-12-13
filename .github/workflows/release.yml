@@ -25,7 +25,7 @@
 #
 # 门禁：版本号与标签一致且不带 -dev；标签指向的提交必须在 main 上（防止从没合并的分支或手滑的本地提交发版）。
 # Secrets 不放 workflow 顶层 env，只注入真正用它的那一步；有没有配由第一步算成输出（secrets 不能直接写在 if 里）。
-# actions 钉到 commit（注释是对应标签），Dependabot 每周更新；产品数据与本地整句模型按 tools/release/data.lock 钉住的 data-vN Release 下载、按锁文件里的哈希校验，标签与哈希记进 build-info.json。
+# actions 钉到 commit（注释是对应标签），Dependabot 每周更新；随包的语言模型与含章·通变按 tools/release/models.lock、词库按 dicts.lock 从模型仓库与词库仓库下载并核对哈希，模型摘要记进 build-info.json。
 name: release
 
 on:
@@ -65,13 +65,21 @@ jobs:
             v*) PLATFORMS="macos windows linux android"; VERSION="${GITHUB_REF_NAME#v}" ;;
             *-v*) PLATFORMS="${GITHUB_REF_NAME%%-v*}"; VERSION="${GITHUB_REF_NAME#*-v}" ;;
           esac
-          declare -A MANIFEST=([macos]=apps/macos/Cargo.toml [windows]=apps/windows/server/Cargo.toml [linux]=apps/linux/server/Cargo.toml [android]=apps/android/core/Cargo.toml)
+          # 每个平台随包、会读自己版本号的程序都要核：设置程序带 -dev 会自称本地开发版、拒绝检查更新（#1123）
+          declare -A MANIFESTS=(
+            [macos]="apps/macos/Cargo.toml apps/settings/Cargo.toml"
+            [windows]="apps/windows/server/Cargo.toml apps/windows/tsf/Cargo.toml apps/windows/settings/Cargo.toml apps/settings/Cargo.toml"
+            [linux]="apps/linux/server/Cargo.toml apps/settings/Cargo.toml"
+            [android]="apps/android/core/Cargo.toml"
+          )
           for platform in $PLATFORMS; do
-            found="$(sed -n 's/^version = "\(.*\)"/\1/p' "${MANIFEST[$platform]}" | head -1)"
-            if [[ "$found" != "$VERSION" ]]; then
-              echo "${MANIFEST[$platform]} 是 $found，标签是 $GITHUB_REF_NAME，先改版本号再打标签" >&2
-              exit 1
-            fi
+            for manifest in ${MANIFESTS[$platform]}; do
+              found="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)"
+              if [[ "$found" != "$VERSION" ]]; then
+                echo "$manifest 是 $found，标签是 $GITHUB_REF_NAME，先改版本号再打标签（docs/notes/release.md 第 1 步）" >&2
+                exit 1
+              fi
+            done
           done
           if [[ "$VERSION" == *-dev ]]; then
             echo "$VERSION 还是开发版号，发版提交要先去掉 -dev（docs/notes/release.md）" >&2
@@ -140,10 +148,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.0
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Detect optional secrets
         id: secrets
@@ -155,8 +163,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tools/release/data-fetch.sh
-          ls -la data/generated data/generated/dicts data/models/hanzhang-tongbian
+          tools/release/data-fetch.sh --platform macos
+          ls -la data/generated
 
       - name: Import signing certificates
         if: steps.secrets.outputs.sign == 'true'
@@ -228,18 +236,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.0
           # 安装包另带一份 32 位 TSF DLL（build.ps1 编）
           targets: i686-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Fetch product data
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tools/release/data-fetch.sh
-          ls -la data/generated data/generated/dicts data/models/hanzhang-tongbian
+          tools/release/data-fetch.sh --platform windows
+          ls -la data/generated
 
       # 与开发机同版本（7.1.0，自带简体中文翻译；Chocolatey 只有 6.x，6 的安装包不带简中）。钉死 GitHub Release 上的文件。
       - name: Install Inno Setup 7.1.0
@@ -264,63 +272,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: tools/release/upload-build.sh windows "$(powershell -NoProfile -Command '(Get-CimInstance Win32_OperatingSystem).Caption' | tr -d '\r')" target/installer/*.exe
 
-  linux:
-    needs: prepare
-    if: needs.prepare.outputs.linux == 'true'
-    # Fcitx5 插件链接的是构建机上的 Fcitx5，与已验证的 Ubuntu 26.04 一致
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: 1.96.0
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-
-      - name: Install Fcitx5 build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake g++ pkg-config libssl-dev libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev nlohmann-json3-dev fcitx5
-
-      - name: Fetch product data
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tools/release/data-fetch.sh
-          ls -la data/generated data/generated/dicts data/models/hanzhang-tongbian
-
-      - name: Build package
-        run: apps/linux/scripts/package.sh
-
-      # 装进临时目录再卸载：包里文件齐、校验过得去、两个二进制在这台机器上找得到全部动态库
-      - name: Smoke-test package
-        run: |
-          work="$RUNNER_TEMP/package-test"
-          mkdir -p "$work"
-          tar -xzf target/linux-package/*.tar.gz -C "$work"
-          cd "$work"/qingjian-*/
-          export XDG_DATA_HOME="$work/data"
-          ./install.sh --prefix "$work/prefix"
-          for binary in "$work/prefix/bin/qingjian-linux-server" "$work/prefix/lib/fcitx5/qingjian.so"; do
-            if ldd "$binary" | grep 'not found'; then exit 1; fi
-          done
-          ./uninstall.sh --prefix "$work/prefix"
-          test ! -e "$work/prefix/bin/qingjian-linux-server"
-
-      - name: Upload to draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/release/upload-build.sh linux "$(. /etc/os-release && echo "$PRETTY_NAME"), Fcitx5 $(pkg-config --modversion Fcitx5Core)" target/linux-package/*.tar.gz
-
-  # deb / rpm：全在容器里编（Rust 部分 Ubuntu 22.04，fcitx5 插件对着 Debian 13 / Fedora 42 各编一份），见 docs/notes/linux-packaging.md。
-  # 只挂在 Release 上、不进 releases.json：每种格式两个包（qingjian 与 qingjian-fcitx5），检查更新与官网下载页仍按 tar.gz 认 Linux。
+  # deb / rpm：全在容器里编（Rust 部分 Ubuntu 22.04，含设置程序；fcitx5 插件对着 Debian 13 / Fedora 42 各编一份），见 docs/notes/linux-packaging.md。
+  # 只挂在 Release 上、不进 releases.json：每种格式两个包（qingjian 与 qingjian-fcitx5），检查更新与官网下载页按 AppImage 认 Linux。
   linux-packages:
     needs: prepare
     if: needs.prepare.outputs.linux == 'true'
@@ -337,12 +290,12 @@ jobs:
       # build.sh 把本机的 ~/.cargo 与 ~/.rustup 挂进 Ubuntu 22.04 容器编 Rust 部分
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.0
 
       - name: Fetch product data
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/release/data-fetch.sh
+        run: tools/release/data-fetch.sh --platform linux
 
       - name: Build deb and rpm
         run: apps/linux/packaging/build.sh deb rpm
@@ -355,6 +308,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/release/upload-build.sh linux-packages "deb：Debian 13 容器；rpm：Fedora 42 容器；Rust 部分：Ubuntu 22.04 容器" target/linux-pkg/out/*.deb target/linux-pkg/out/*.rpm
+
+  # AppImage：在 Debian 13 容器里编（Fcitx5 ≥ 5.1.8 里 glibc 最老的），见 docs/notes/linux-appimage.md。
+  # 进 releases.json，官网 Linux 的下载按钮直接给它。
+  linux-appimage:
+    needs: prepare
+    if: needs.prepare.outputs.linux == 'true'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 只给 upload-build.sh 记工具链版本；编译用的是容器里的同一版
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+
+      - name: Fetch product data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release/data-fetch.sh --platform linux
+
+      - name: Build AppImage
+        run: apps/linux/appimage/build.sh
+
+      # Debian 13 容器里装、起 Fcitx5、Mousepad 里打字比对；Ubuntu 24.04（Fcitx5 5.1.7）应按预期拒装
+      - name: Smoke-test AppImage
+        timeout-minutes: 30
+        run: apps/linux/appimage/test/test.sh target/appimage/qingjian-*-linux-x86_64.AppImage debian13 ubuntu2404
+
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release/upload-build.sh linux-appimage "Debian 13 容器，Fcitx5 5.1.12" target/appimage/qingjian-*-linux-x86_64.AppImage
 
   android:
     needs: prepare
@@ -372,10 +363,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.0
           targets: aarch64-linux-android
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Gradle 8.14 只认到 JDK 24，runner 缺省的是 25
       - name: Use JDK 21
@@ -398,8 +389,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tools/release/data-fetch.sh
-          ls -la data/generated data/generated/dicts
+          tools/release/data-fetch.sh --platform android
+          ls -la data/generated
 
       - name: Build signed APK
         env:
@@ -430,7 +421,7 @@ jobs:
         run: tools/release/upload-build.sh android "$(. /etc/os-release && echo "$PRETTY_NAME"), NDK $NDK_VERSION" target/android-package/*.apk
 
   publish:
-    needs: [prepare, macos, windows, linux, linux-packages, android]
+    needs: [prepare, macos, windows, linux-packages, linux-appimage, android]
     # 没选中的平台是 skipped，照样发；有平台失败就停在草稿
     if: ${{ !cancelled() && needs.prepare.result == 'success' && !contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-26.04
@@ -443,9 +434,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Detect optional secrets
         id: secrets

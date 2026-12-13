@@ -8,15 +8,19 @@
 mod candidate_editor;
 mod candidates;
 mod command;
+mod indicator_menu;
 mod layered;
 mod monitor;
 mod painter;
 mod panel;
 mod status;
+mod taskbar_icon;
 mod window_class;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -43,12 +47,12 @@ pub use self::panel::PanelEvents;
 use self::panel::PanelWindow;
 use self::status::StatusBar;
 use crate::dispatch::{
-    CandidateMenu, CandidateSink, KeyHintView, PanelFrame, RenderSettings, StatusEvent, StatusSink,
-    StatusView,
+    CandidateMenu, CandidateSink, IndicatorMenu, KeyHintView, PanelFrame, RenderSettings,
+    StatusEvent, StatusSink, StatusView,
 };
 
-/// 状态条上的操作（点格子 / 拖动结束）回给 Router 的回调，UI 线程上调。
-pub type StatusEvents = Box<dyn Fn(StatusEvent) + Send>;
+/// 状态条与任务栏菜单上的操作回给 Router 的回调，由 UI 线程或独立菜单线程调。
+pub type StatusEvents = Arc<dyn Fn(StatusEvent) + Send + Sync>;
 
 /// 唤醒 UI 线程去排空命令队列的线程消息。
 const WM_WAKE: u32 = WM_APP;
@@ -61,6 +65,15 @@ pub struct UiHandle {
 
     /// UI 线程 id，`PostThreadMessageW` 用。
     thread_id: u32,
+
+    /// 候选窗口当前是否在光标上方倒着排（UI 线程写、Router 线程读）。
+    reversed: Arc<AtomicBool>,
+
+    /// 来自前台青简 DLL 的活跃消息单调序号（Router 线程写、UI 线程读）。
+    ime_activity: Arc<AtomicU64>,
+
+    /// 任务栏右键菜单线程选完后回传给 Router 工人线程的回调。
+    on_status: StatusEvents,
 }
 
 impl UiHandle {
@@ -73,14 +86,32 @@ impl UiHandle {
         // 用 Option<u32> 而非 Result 回报，免得 windows Error 跨线程。
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
         let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
+        let reversed = Arc::new(AtomicBool::new(false));
+        let ime_activity = Arc::new(AtomicU64::new(0));
+        let ui_reversed = Arc::clone(&reversed);
+        let ui_activity = Arc::clone(&ime_activity);
+        let ui_status = Arc::clone(&on_status);
         thread::Builder::new()
             .name("qingjian-candidates".to_owned())
-            .spawn(move || run(command_rx, &ready_tx, on_status, on_click, on_panel))
+            .spawn(move || {
+                run(
+                    command_rx,
+                    &ready_tx,
+                    ui_status,
+                    on_click,
+                    on_panel,
+                    ui_reversed,
+                    ui_activity,
+                )
+            })
             .map_err(|_| Error::from(E_FAIL))?;
         match ready_rx.recv() {
             Ok(Some(thread_id)) => Ok(Self {
                 sender: command_tx,
                 thread_id,
+                reversed,
+                ime_activity,
+                on_status,
             }),
             _ => Err(Error::from(E_FAIL)),
         }
@@ -126,6 +157,10 @@ impl CandidateSink for UiHandle {
     fn close_menu(&self) {
         self.post(UiCommand::MenuClose);
     }
+
+    fn reversed(&self) -> bool {
+        self.reversed.load(Ordering::Relaxed)
+    }
 }
 
 impl StatusSink for UiHandle {
@@ -135,6 +170,14 @@ impl StatusSink for UiHandle {
 
     fn hide_status(&self) {
         self.post(UiCommand::StatusHide);
+    }
+
+    fn note_ime_activity(&self, seq: u64) {
+        self.ime_activity.store(seq, Ordering::Release);
+    }
+
+    fn show_indicator_menu(&self, menu: IndicatorMenu) {
+        indicator_menu::show(menu, Arc::clone(&self.on_status));
     }
 
     fn open_settings(&self) {
@@ -184,6 +227,8 @@ fn run(
     on_status: StatusEvents,
     on_click: CandidateClicks,
     on_panel: PanelEvents,
+    reversed: Arc<AtomicBool>,
+    ime_activity: Arc<AtomicU64>,
 ) {
     // 按物理像素定位，与应用报来的组句屏幕矩形对齐；已设过会失败，忽略。
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -191,7 +236,7 @@ fn run(
     // 装上时随 Configure 命令建。
     let painter: SharedPainter = Rc::new(RefCell::new(None));
     // 先建窗口再报 id：建窗口顺带建起本线程的消息队列，之后 PostThreadMessageW 才有处可投。
-    let window = match CandidateWindow::new(painter.clone(), on_click) {
+    let window = match CandidateWindow::new(painter.clone(), on_click, reversed) {
         Ok(window) => window,
         Err(error) => {
             tracing::error!(%error, "建候选窗口失败，Server 将不显示候选框");
@@ -199,20 +244,21 @@ fn run(
             return;
         }
     };
-    let panel = match PanelWindow::new(on_panel) {
+    let panel = match PanelWindow::new(on_panel, painter.clone()) {
         Ok(panel) => Some(panel),
         Err(error) => {
             tracing::error!(%error, "建符号面板窗口失败，将不显示符号面板");
             None
         }
     };
-    let status = match StatusBar::new(on_status, painter.clone()) {
+    let status = match StatusBar::new(on_status, painter.clone(), ime_activity) {
         Ok(status) => Some(status),
         Err(error) => {
             tracing::error!(%error, "建悬浮状态条失败，将不显示状态条");
             None
         }
     };
+    taskbar_icon::sync();
     if ready.send(Some(thread_id)).is_err() {
         return;
     }
@@ -287,7 +333,11 @@ fn apply(
         }
         UiCommand::Configure(settings) => {
             Painter::configure(painter, &settings);
+            window.set_keep_annotation_line(settings.keep_annotation_line);
             window.theme_changed();
+            if let Some(panel) = panel {
+                panel.theme_changed();
+            }
         }
     }
 }

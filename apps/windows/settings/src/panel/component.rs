@@ -61,7 +61,7 @@ impl Component for Settings {
             }
             Message::TranslationPos(on) => self.save("general", "translation_pos", on),
             Message::PageSize(Some(value)) => {
-                let size = (value.round() as i64).clamp(1, 9);
+                let size = (value.round() as i64).clamp(1, qingjian_platform::MAX_PAGE_SIZE as i64);
                 self.save("general", "page_size", size);
             }
             Message::Scheme(Some(i)) if i < general::SCHEMES.len() => {
@@ -214,16 +214,16 @@ impl Component for Settings {
                 self.save("predict", "slots", slots);
             }
             Message::CloudSentence(on) => self.save("predict", "sentence", on),
-            Message::CloudSentenceTranslation(on) => {
-                self.save("predict", "sentence_translation", on)
-            }
             Message::TestConnection => {
                 if matches!(self.cloud_status, CloudStatus::Testing) {
                     return;
                 }
                 self.cloud_status = CloudStatus::Testing;
                 let config = self.config.predict.clone();
-                let usage_path = self.data_dir().join(qingjian_predict::API_USAGE_FILE);
+                let usage_path = self
+                    .user_dirs()
+                    .records()
+                    .join(qingjian_predict::API_USAGE_FILE);
                 context.spawn_background(move |cancel| {
                     Message::CloudTestDone(cloud::run_test(&config, usage_path, &cancel))
                 });
@@ -365,7 +365,7 @@ impl Component for Settings {
             }
             Message::ExportLogs => export_logs(),
             Message::ClearInputLog => {
-                let log = self.data_dir().join("input-log.jsonl");
+                let log = self.user_dirs().input_log();
                 if let Err(error) = std::fs::remove_file(&log)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {

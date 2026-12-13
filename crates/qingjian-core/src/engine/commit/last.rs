@@ -8,6 +8,9 @@ pub struct Choice {
 
     /// 记录的文本。
     pub text: String,
+
+    /// 同时记了一份的简拼记录键（`shishan` 选的 屎山 记到 `^ss`，见 `Engine::abbreviation_key`）；没记时是空串。
+    pub abbreviation: String,
 }
 
 /// 最近一次上屏记了哪些学习：用户把它退格删掉、再打同一段拼音换选别的词时，把这些记录退回去。
@@ -22,6 +25,11 @@ pub struct LastCommit {
 
     /// 应用里收到的最后一个字符（上屏译文时是译文的），自动空格按它判断上文。
     pub tail: Option<char>,
+
+    /// 这次选词上屏在屏幕末尾落下的西文词尾（如 `very`、`开发 rust` 的 `rust`、译词 `develop`）；
+    /// 直通字符、标点、原样上屏、快捷 / 自定义短语或汉字结尾时为 `None`。
+    /// 连续选两个英文词时用来判断上文是不是选出来的词，并在应用提供光标前文时核对中间没有空格 / 换行 / Shift 大写 / 退格打断。
+    pub english_tail: Option<String>,
 
     /// 消耗掉的那段拼音（按输入串记选择用的键）。
     pub input: String,
@@ -45,8 +53,21 @@ pub struct LastCommit {
     /// 输入日志里这次上屏的序号，撤销时指回去。
     pub log_id: u64,
 
-    /// 整段拼音分几次选完时记的「整段 → 合成词」选择（学习键，选择记录），撤销时一并退回。
-    pub phrase: Option<(String, Choice)>,
+    /// 整段拼音上屏完时记的「整段 → 合成词」选择，撤销时一并退回。
+    pub phrase: Option<BufferPhrase>,
+}
+
+/// 一段拼音上屏完（分几次选完，或一次选中的短整句）时对整段记的学习，见 `Engine::finish_buffer`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferPhrase {
+    /// 整段拼音的学习键。
+    pub key: String,
+
+    /// 这段拼音下记的选择。
+    pub choice: Choice,
+
+    /// 这次才把它记成用户词：撤销时连词一起删掉，选错的整句不留在用户词里。
+    pub created: bool,
 }
 
 impl LastCommit {
@@ -56,6 +77,7 @@ impl LastCommit {
             text: text.to_owned(),
             chars: text.chars().count(),
             tail: text.chars().last(),
+            english_tail: None,
             input: String::new(),
             chosen: None,
             choice: None,
