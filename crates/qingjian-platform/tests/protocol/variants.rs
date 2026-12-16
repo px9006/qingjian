@@ -116,6 +116,7 @@ fn client_messages() -> Vec<ClientMessage> {
             command: IndicatorCommand::ShowMenu { x: 1820, y: 1040 },
         },
         ClientMessage::CloseSession { session },
+        ClientMessage::SelectionWrapped { session },
     ]
 }
 
@@ -153,6 +154,41 @@ fn server_messages() -> Vec<ServerMessage> {
             caret: Some(CaretEdit::DeletePair {
                 opener: '（',
                 closer: '）',
+            }),
+        },
+        ServerMessage::KeyResult {
+            session,
+            outcome: KeyOutcome::Consumed,
+            commit: Some("（）".to_owned()),
+            frame: Frame::default(),
+            english: None,
+            caret: Some(CaretEdit::WrapOrBack {
+                open: '（',
+                close: '）',
+                back: 1,
+            }),
+        },
+        ServerMessage::KeyResult {
+            session,
+            outcome: KeyOutcome::Consumed,
+            commit: Some("）".to_owned()),
+            frame: Frame::default(),
+            english: None,
+            caret: Some(CaretEdit::WrapOrSkip {
+                open: '(',
+                close: ')',
+                closer: '）',
+            }),
+        },
+        ServerMessage::KeyResult {
+            session,
+            outcome: KeyOutcome::Consumed,
+            commit: Some("】".to_owned()),
+            frame: Frame::default(),
+            english: None,
+            caret: Some(CaretEdit::WrapOrPlain {
+                open: '[',
+                close: ']',
             }),
         },
         ServerMessage::Committed {

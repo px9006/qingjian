@@ -4,7 +4,101 @@
 
 mod pairs;
 
-pub use pairs::{PairEdit, Pairs};
+pub use pairs::{PairEdit, Pairs, selection_pair};
+
+/// 宿主是不是代码编辑器 / IDE。选中文字后不替它们包括号：编辑器自己会处理选区，输入法别抢。
+/// Windows 看 exe 名（小写），macOS 看 bundle identifier（小写）；认不出来一律当普通应用。
+pub fn is_ide_application(app: Option<&str>) -> bool {
+    let Some(app) = app.map(str::trim).filter(|app| !app.is_empty()) else {
+        return false;
+    };
+    let lower = app.to_ascii_lowercase();
+    let exe = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    const IDE_EXES: &[&str] = &[
+        "code.exe",
+        "code - insiders.exe",
+        "code-insiders.exe",
+        "codium.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "trae.exe",
+        "trae cn.exe",
+        "devenv.exe",
+        "studio64.exe",
+        "studio.exe",
+        "eclipse.exe",
+        "sublime_text.exe",
+        "zed.exe",
+        "notepad++.exe",
+        "atom.exe",
+        "brackets.exe",
+        "qtcreator.exe",
+        "codeblocks.exe",
+        "devcpp.exe",
+        "fleet.exe",
+        "gvim.exe",
+        "neovide.exe",
+        "nvim-qt.exe",
+        "emacs.exe",
+        "runemacs.exe",
+        "helix.exe",
+        "hx.exe",
+        "dreamweaver.exe",
+    ];
+    if IDE_EXES.contains(&exe) {
+        return true;
+    }
+    // JetBrains 的 exe 有的带 64：idea64.exe、pycharm64.exe……
+    if let Some(stem) = exe.strip_suffix(".exe") {
+        let stem = stem.strip_suffix("64").unwrap_or(stem);
+        const JETBRAINS_STEMS: &[&str] = &[
+            "idea",
+            "pycharm",
+            "webstorm",
+            "goland",
+            "clion",
+            "rider",
+            "phpstorm",
+            "rubymine",
+            "datagrip",
+            "dataspell",
+            "aqua",
+            "rustrover",
+        ];
+        if JETBRAINS_STEMS.contains(&stem) {
+            return true;
+        }
+    }
+    // macOS 的 bundle identifier。JetBrains 系统一是 com.jetbrains.*；Sublime 是 com.sublimetext.*。
+    const IDE_BUNDLES: &[&str] = &[
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.vscodium.codium",
+        "com.vscodium.vscodium",
+        "com.cursor.cursor",
+        "com.exafunction.windsurf",
+        "com.trae.app",
+        "com.apple.dt.xcode",
+        "com.google.android.studio",
+        "dev.zed.zed",
+        "com.github.atom",
+        "org.eclipse.eclipse",
+        "com.neovide.neovide",
+        "org.vim.macvim",
+        "com.qvacua.vimr",
+        "com.barebones.bbedit",
+        "com.macromates.textmate",
+        "com.coteditor.coteditor",
+        "com.panic.nova",
+    ];
+    if IDE_BUNDLES.contains(&lower.as_str()) {
+        return true;
+    }
+    const IDE_BUNDLE_PREFIXES: &[&str] = &["com.jetbrains.", "com.sublimetext."];
+    IDE_BUNDLE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
 
 /// 这个半角字符是不是会转成全角标点的一员（`,` `.` `?` `!` 引号、括号这些）。
 /// 壳用它分流组句中的标点：会转的先把高亮候选上屏再补标点（`nihao,` 一气打完「你好，」），
@@ -111,6 +205,20 @@ impl Punctuation {
         &mut self.pairs
     }
 
+    /// 成对记录里是不是正等着跳过这个右半边（只读，不改状态）。
+    pub fn closes(&self, closer: char) -> bool {
+        self.pairs.closes(closer)
+    }
+
+    /// 有选区的括号包裹已经完成（壳做了文档编辑）：清掉刚记下的普通成对状态；
+    /// 下一次按引号应当重新从左引号开始，不能接着上一次的左右交替。
+    pub fn note_selection_wrapped(&mut self) {
+        self.pairs.clear();
+        self.double_quote_open = false;
+        self.single_quote_open = false;
+        self.after_digit = false;
+    }
+
     /// 符号 `text` 要上屏了，按成对规则改（见 [`Pairs::edit`]）。开着成对时中文弯引号的左右由成对记录定：
     /// 补过、还没跳过的右引号才是右引号，别的一律当左引号补一对——交替状态可能停在上一次（删掉过半边、挪过光标），
     /// 不能再信它；左右交替跟着成对记录走，关了成对之后接着交替也是对的。
@@ -192,5 +300,52 @@ mod tests {
         assert!(!converts('/'));
         assert!(!converts('@'));
         assert!(!converts('中'));
+    }
+
+    #[test]
+    fn selection_wrapped_resets_quote_state_for_the_next_quote() {
+        let mut p = Punctuation::default();
+        assert_eq!(p.convert('"'), Some("“"));
+        p.note_selection_wrapped();
+        assert_eq!(p.convert('"'), Some("“"));
+        assert_eq!(p.convert('"'), Some("”"));
+        assert_eq!(p.convert('"'), Some("“"));
+    }
+
+    #[test]
+    fn ide_hosts_are_recognized_by_exe_or_bundle() {
+        for app in [
+            "Code.exe",
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+            "devenv.exe",
+            "idea64.exe",
+            "pycharm64.exe",
+            "studio64.exe",
+            "sublime_text.exe",
+            "cursor.exe",
+        ] {
+            assert!(is_ide_application(Some(app)), "{app}");
+        }
+        for bundle in [
+            "com.microsoft.VSCode",
+            "com.jetbrains.intellij",
+            "com.sublimetext.4",
+            "com.apple.dt.Xcode",
+            "com.google.android.studio",
+        ] {
+            assert!(is_ide_application(Some(bundle)), "{bundle}");
+        }
+        for app in [
+            "notepad.exe",
+            "winword.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "com.apple.TextEdit",
+            "com.apple.Safari",
+            "",
+        ] {
+            assert!(!is_ide_application(Some(app)), "{app}");
+        }
+        assert!(!is_ide_application(None));
     }
 }

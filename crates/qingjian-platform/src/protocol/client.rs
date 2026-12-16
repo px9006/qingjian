@@ -158,6 +158,13 @@ pub enum ClientMessage {
         /// 会话标识。
         session: SessionId,
     },
+
+    /// DLL 刚完成了「有选区括号包裹」的文档编辑（[`CaretEdit::WrapOrBack`] 等）。
+    /// Server 按键时按普通成对乐观更新了状态，这里让 Core 清掉那次的成对记录并把引号交替归零。
+    SelectionWrapped {
+        /// 会话标识。
+        session: SessionId,
+    },
 }
 
 impl ClientMessage {
@@ -178,7 +185,8 @@ impl ClientMessage {
             | Self::SyncMode { session }
             | Self::ImeSwitched { session }
             | Self::Indicator { session, .. }
-            | Self::CloseSession { session } => session,
+            | Self::CloseSession { session }
+            | Self::SelectionWrapped { session } => session,
         }
     }
 }

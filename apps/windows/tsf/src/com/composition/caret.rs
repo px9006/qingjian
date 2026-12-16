@@ -102,6 +102,37 @@ pub(super) fn move_caret(context: &ITfContext, ec: u32, delta: i32) -> Result<()
     result
 }
 
+/// 当前选区里的文字；没有选区、读不到或超过 `max` 个 UTF-16 单元时返回 `None`。
+/// 选中文字后按括号键要用它把选区原文连同括号一起替换回去。
+pub(super) fn selected_text(context: &ITfContext, ec: u32, max: usize) -> Option<String> {
+    let mut selection = [TF_SELECTION::default()];
+    let mut fetched = 0u32;
+    if unsafe {
+        context
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            .is_err()
+    } || fetched == 0
+    {
+        return None;
+    }
+    let range = unsafe { ManuallyDrop::take(&mut selection[0].range) }?;
+    let empty = unsafe { range.IsEmpty(ec) };
+    if empty.is_ok_and(|empty| empty.as_bool()) {
+        return None;
+    }
+    let mut buffer = vec![0u16; max.saturating_add(1)];
+    let mut count = 0u32;
+    let read = unsafe { range.GetText(ec, 0, &mut buffer, &mut count) };
+    if read.is_err() {
+        return None;
+    }
+    let count = count as usize;
+    if count == 0 || count > max {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..count]))
+}
+
 /// 删掉插入点后的 1 个 BMP 字符（用于原生 TSF 宿主的空对退格双删）。
 pub(super) fn delete_next(context: &ITfContext, ec: u32) -> Result<()> {
     let Some(range) = caret(context, ec) else {

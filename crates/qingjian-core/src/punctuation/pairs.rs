@@ -111,6 +111,36 @@ fn closer_of(opener: char) -> Option<char> {
         .map(|(_, close)| *close)
 }
 
+/// 选中文字时按一个括号键，要包住选区的左右两半（均为单个 BMP 字符）。
+///
+/// 左半边键（以及中文弯引号的左引号）给正常不选中时会补的全角对；右半边键给英文 ASCII 对，
+/// 包括 `<> {} [] '' "" ()`。调用方只在中文模式、成对开关开着时调用；英文模式不经过这里。
+pub fn selection_pair(text: &str) -> Option<(char, char)> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if let Some(&(open, close)) = FULL_WIDTH.iter().find(|(open, _)| *open == c) {
+        return Some((open, close));
+    }
+    let ascii = |open: char, close: char| Some((open, close));
+    match c {
+        '）' => ascii('(', ')'),
+        '】' | '］' | '〕' | '〗' => ascii('[', ']'),
+        '」' | '』' | '｝' => ascii('{', '}'),
+        '》' | '〉' | '＞' => ascii('<', '>'),
+        '”' | '〞' => ascii('"', '"'),
+        '’' => ascii('\'', '\''),
+        '(' | ')' => ascii('(', ')'),
+        '[' | ']' => ascii('[', ']'),
+        '{' | '}' => ascii('{', '}'),
+        '<' | '>' => ascii('<', '>'),
+        '"' => ascii('"', '"'),
+        '\'' => ascii('\'', '\''),
+        _ => None,
+    }
+}
+
 fn opener_of(closer: char) -> Option<char> {
     FULL_WIDTH
         .iter()
@@ -218,5 +248,58 @@ mod tests {
         pairs.clear();
         assert_eq!(pairs.edit("）", true), None);
         assert_eq!(pairs.backspace(), None);
+    }
+
+    #[test]
+    fn selection_pair_left_half_gives_the_normal_full_width_pair() {
+        for (open, close) in [
+            ('（', '）'),
+            ('【', '】'),
+            ('「', '」'),
+            ('《', '》'),
+            ('“', '”'),
+            ('‘', '’'),
+        ] {
+            assert_eq!(selection_pair(&open.to_string()), Some((open, close)));
+        }
+    }
+
+    #[test]
+    fn selection_pair_right_half_gives_ascii_pairs() {
+        for (text, expected) in [
+            ('）', ('(', ')')),
+            ('】', ('[', ']')),
+            ('」', ('{', '}')),
+            ('》', ('<', '>')),
+            ('”', ('"', '"')),
+            ('’', ('\'', '\'')),
+            (')', ('(', ')')),
+            (']', ('[', ']')),
+            ('}', ('{', '}')),
+            ('>', ('<', '>')),
+            ('"', ('"', '"')),
+            ('\'', ('\'', '\'')),
+        ] {
+            assert_eq!(selection_pair(&text.to_string()), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn selection_pair_left_half_ascii_keys_wrap_ascii_pairs() {
+        for (text, expected) in [
+            ('(', ('(', ')')),
+            ('[', ('[', ']')),
+            ('{', ('{', '}')),
+            ('<', ('<', '>')),
+        ] {
+            assert_eq!(selection_pair(&text.to_string()), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn selection_pair_ignores_non_brackets() {
+        for text in ["，", "。", "、", "a", "", "（）", "·"] {
+            assert_eq!(selection_pair(text), None, "{text}");
+        }
     }
 }

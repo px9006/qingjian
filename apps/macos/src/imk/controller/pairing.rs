@@ -16,6 +16,9 @@ static NO_ACCESS_LOGGED: AtomicBool = AtomicBool::new(false);
 /// 超出窗口不再盲删，避免用户稍后用鼠标点去别处按退格误删后面的字。
 const BLIND_BACKSPACE_TTL: Duration = Duration::from_secs(2);
 
+/// 选中文字后按括号键，最多搬回多少字符；超长选区不做包裹，退回普通成对行为。
+const MAX_WRAP_SELECTION: usize = 16_384;
+
 thread_local! {
     /// 最近一次补全成对符号的时间（IMK 全在主线程），供无前后文应用短窗口退格双删判断。
     static LAST_PAIR_INSERT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -25,6 +28,18 @@ impl QingjianInputController {
     /// 在 `text` 上屏前套用成对符号规则：返回 `true` 表示已经完成插入或跳过，调用方不再照常上屏。
     /// 没有系统「辅助功能 / 发送事件」权限时不补全右半边，避免光标停在右半边外。
     pub(super) fn apply_paired(&self, text: &str, english: bool, client: TextClient<'_>) -> bool {
+        // 中文模式下有选区：打左半边键用这一键正常会补的全角对，打右半边键用 ASCII 对，把选中的
+        // 文字原样包起来（替换选区后光标落在右半边后面）。IDE 自己会处理选区，由 Core 判断排除；
+        // 这一步只是把文字替换回去，不依赖辅助功能权限。
+        if let Some((open, close)) =
+            host::with(|h| h.engine.selection_pair(text, english)).flatten()
+            && let Some((selected, range)) = client.selected_text(MAX_WRAP_SELECTION)
+        {
+            let wrapped = format!("{open}{selected}{close}");
+            client.replace_range(&wrapped, range);
+            let _ = host::with(|h| h.engine.note_selection_wrapped());
+            return true;
+        }
         if !synthetic::has_access() {
             if !NO_ACCESS_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!("paired punctuation skipped: Accessibility access not granted");

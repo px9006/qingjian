@@ -17,6 +17,9 @@ use crate::com::service::SharedClient;
 /// 方向键挪光标（`SendInput`）落到应用并回传 TSF 选区前的防竞态窗口；快速连敲 `（）` 时用它抵消左移，避免误重插右半边。
 const RECENT_INJECTED_LEFT_TTL: Duration = Duration::from_millis(250);
 
+/// 模拟 Shift 松/按之后，还可能和真实 Shift 事件交错到达；这期间一律不把 Shift 当单击切换键。
+const INJECTED_SHIFT_GUARD_TTL: Duration = Duration::from_millis(250);
+
 /// 每一键的补报上限：轮询一拍 80 ms，六次约半秒，足够等到 AutoCAD 这类宿主算完组句文字的排版，
 /// 同时避免对始终不给光标的宿主持续空转。
 const MAX_ANCHOR_RETRIES: u8 = 6;
@@ -114,6 +117,10 @@ pub(crate) struct Shared {
     /// 给 Chromium 系应用挪光标时模拟的 Shift 事件还有几个没经过击键 sink；它们不算用户按的，单击 Shift 的判定要跳过。
     injected_shift: Cell<u32>,
 
+    /// 刚发过模拟 Shift（箭头 / 退格等）后的一小段保护窗口：窗口内到达的 Shift 事件可能和真实按键交错，
+    /// 不再交给单击切中英判定（见 [`Self::take_injected_shift`]）。
+    injected_shift_guard_until: Cell<Option<Instant>>,
+
     /// 刚刚经 `SendInput` 发出的左方向键过期时间（[`RECENT_INJECTED_LEFT_TTL`] 内）；
     /// 快速连敲 `（）` 时宿主尚未把左移后的选区同步回 TSF，凭此直接按跳过右半边处理，避免落出 `（））`。
     recent_injected_lefts: RefCell<RecentLefts>,
@@ -170,6 +177,7 @@ impl Shared {
             server_stale: Cell::new(false),
             foreground: Cell::new(false),
             injected_shift: Cell::new(0),
+            injected_shift_guard_until: Cell::new(None),
             recent_injected_lefts: RefCell::new(RecentLefts::default()),
             last_pair_insert: Cell::new(None),
             pair_backspace_armed: Cell::new(false),
@@ -422,11 +430,16 @@ impl Shared {
 
     pub(crate) fn ignore_shift_events(&self, count: u32) {
         self.injected_shift.set(self.injected_shift.get() + count);
+        if count > 0 {
+            self.injected_shift_guard_until
+                .set(Some(Instant::now() + INJECTED_SHIFT_GUARD_TTL));
+        }
     }
 
     /// 失焦时清掉：模拟的 Shift 没回到本线程（焦点刚好切走），留着会吞掉用户之后真按的一次。
     pub(crate) fn clear_injected_shift(&self) {
         self.injected_shift.set(0);
+        self.injected_shift_guard_until.set(None);
         self.injected_backspace.set(false);
         self.recent_injected_lefts.borrow_mut().clear();
         self.clear_pair_insert();
@@ -487,6 +500,14 @@ impl Shared {
 
     /// 这个 Shift 事件是模拟的：消耗一个计数并返回 `true`。
     pub(crate) fn take_injected_shift(&self) -> bool {
+        if self.injected_shift.get() == 0
+            && self
+                .injected_shift_guard_until
+                .get()
+                .is_some_and(|until| Instant::now() <= until)
+        {
+            return true;
+        }
         let left = self.injected_shift.get();
         self.injected_shift.set(left.saturating_sub(1));
         left > 0

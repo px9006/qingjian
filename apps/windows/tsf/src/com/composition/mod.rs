@@ -35,6 +35,9 @@ use super::service::SharedClient;
 /// 宿主读不到光标后文时，补全成对符号后允许空对退格双删的最短窗口（与 macOS 壳对齐）。
 const BLIND_BACKSPACE_TTL: Duration = Duration::from_secs(2);
 
+/// 选中文字后按括号键，最多原样搬回多少 UTF-16 单元；超长的选区不做包裹，退回普通成对行为。
+const MAX_WRAP_SELECTION: usize = 16_384;
+
 /// 内联要显示的拼音行（跳过被纠错划掉的原字母）；空串表示没有组句内容。
 pub(crate) fn preedit_string(frame: &Frame) -> String {
     frame
@@ -57,6 +60,42 @@ pub(crate) fn apply(
     preedit: &str,
     caret: Option<CaretEdit>,
 ) -> Result<()> {
+    // 中文模式的左 / 右半边键带着「有选区就包住选中文字」的包裹编辑。选区有没有、原文是什么
+    // 只有这里读得到：有选区就整体替换成 开+原文+闭（光标落在闭后面），没有选区就照原来的
+    // 成对路径走，未选中时的输入完全不变。
+    let caret = match caret {
+        Some(
+            edit @ (CaretEdit::WrapOrBack { .. }
+            | CaretEdit::WrapOrSkip { .. }
+            | CaretEdit::WrapOrPlain { .. }),
+        ) => {
+            let Some((open, close)) = wrap_pair_of(edit) else {
+                return Ok(());
+            };
+            let selected = if !shared.has_composition() && preedit.is_empty() {
+                caret::selected_text(context, ec, MAX_WRAP_SELECTION)
+                    .or_else(|| control::selected_text(MAX_WRAP_SELECTION))
+            } else {
+                None
+            };
+            if !shared.has_composition()
+                && preedit.is_empty()
+                && let Some(selected) = selected
+            {
+                let mut wrapped =
+                    String::with_capacity(selected.len() + open.len_utf8() + close.len_utf8());
+                wrapped.push(open);
+                wrapped.push_str(&selected);
+                wrapped.push(close);
+                commit_text(shared, context, ec, &wrapped)?;
+                shared.clear_pair_insert();
+                report_selection_wrapped(engine);
+                return Ok(());
+            }
+            fallback_caret(edit)
+        }
+        other => other,
+    };
     match (commit, caret) {
         // 最后一个字是补上过的右半边：前面的照常上屏，光标后面正是它就跳过、不是就照常插入
         (Some(text), Some(CaretEdit::Skip(closer))) if text.ends_with(closer) => {
@@ -133,6 +172,26 @@ pub(crate) fn apply(
     Ok(())
 }
 
+/// 包裹编辑携带的括号对。
+fn wrap_pair_of(caret: CaretEdit) -> Option<(char, char)> {
+    match caret {
+        CaretEdit::WrapOrBack { open, close, .. }
+        | CaretEdit::WrapOrSkip { open, close, .. }
+        | CaretEdit::WrapOrPlain { open, close } => Some((open, close)),
+        _ => None,
+    }
+}
+
+/// 没有选区时，包裹编辑退化成原来的普通成对编辑。
+fn fallback_caret(caret: CaretEdit) -> Option<CaretEdit> {
+    match caret {
+        CaretEdit::WrapOrBack { back, .. } => Some(CaretEdit::Back(back)),
+        CaretEdit::WrapOrSkip { closer, .. } => Some(CaretEdit::Skip(closer)),
+        CaretEdit::WrapOrPlain { .. } => None,
+        other => Some(other),
+    }
+}
+
 /// 插入点挪 `delta` 个字（负数往回）。Chromium 系应用与系统代管的老控件不认输入法经 TSF 改的选区，改发方向键（见 [`caret_by_keys`]）；
 /// 方向键排在输入队列里，等这次会话结束、应用落下上屏文字之后才处理。
 fn move_caret(shared: &Shared, context: &ITfContext, ec: u32, delta: i32) -> Result<()> {
@@ -153,6 +212,16 @@ fn report_privacy(engine: &SharedClient, private: bool) {
         && let Err(error) = client.set_private(private)
     {
         super::log::log(&format!("报私密状态失败: {error}"));
+    }
+}
+
+/// 选中的文字已经连括号一起替换回文档：让 Server 清掉这一键乐观记下的普通成对状态。
+fn report_selection_wrapped(engine: &SharedClient) {
+    if let Ok(mut guard) = engine.try_borrow_mut()
+        && let Some(client) = guard.as_mut()
+        && let Err(error) = client.selection_wrapped()
+    {
+        super::log::log(&format!("报选区包裹完成失败: {error}"));
     }
 }
 

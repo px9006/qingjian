@@ -13,4 +13,18 @@ pub enum CaretEdit {
 
     /// 没在组句时按下单次退格且刚补完一对空括号：与本次放行给宿主的退格配合把补上的右半边 `closer` 也一并删掉。
     DeletePair { opener: char, closer: char },
+
+    /// 有选区时把选中的文字包在 `open` / `close` 之间（选区换成 开+原文+闭，光标停在闭之后）；
+    /// 没有选区时照常上屏，并按普通成对 `Back(back)` 把光标退回。
+    WrapOrBack { open: char, close: char, back: u32 },
+
+    /// 有选区时把选中的文字包在 `open` / `close` 之间；没有选区时照常按普通 `Skip(closer)` 处理。
+    WrapOrSkip {
+        open: char,
+        close: char,
+        closer: char,
+    },
+
+    /// 有选区时把选中的文字包在 `open` / `close` 之间；没有选区时照常上屏（例如没有配对可跳过的右半边）。
+    WrapOrPlain { open: char, close: char },
 }

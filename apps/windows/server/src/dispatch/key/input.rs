@@ -2,7 +2,7 @@
 
 use qingjian_core::candidate::arrows::{Arrow, Focus};
 use qingjian_core::{Backspace, CandidateKind, PairEdit, QUESTION_PREFIX, punctuation, zhuyin};
-use qingjian_platform::protocol::{CaretEdit, KeyEvent, KeyModifiers};
+use qingjian_platform::protocol::{CaretEdit, KeyEvent, KeyModifiers, PROTOCOL_VERSION};
 use qingjian_platform::{CommitKey, CommitKeys, CommitRoute, NumpadDigit};
 
 use super::{Effect, codes, with_prefix};
@@ -504,17 +504,42 @@ impl Router {
     }
 
     /// 成对符号（#928）：符号 `text` 要补右半边或要跳过补上的那个时，记下要 DLL 做的光标编辑，返回要上屏的文本。
+    ///
+    /// 中文模式、不是 IDE 且 DLL 协议够新时，再带上「有选区就把选中的文字包起来」的包裹编辑；
+    /// 选区是否为空只有 DLL 的编辑会话读得到，空选区时 DLL 按普通成对路径照旧处理。
     fn pair(&mut self, text: String, english: bool) -> String {
+        let wrap = (self.focused_dll_protocol() >= PROTOCOL_VERSION)
+            .then(|| self.engine.selection_pair(&text, english))
+            .flatten();
         match self.engine.pair_punctuation(&text, english) {
             Some(PairEdit::Insert { text, back }) => {
-                self.pending_caret = Some(CaretEdit::Back(back as u32));
+                self.pending_caret = Some(match wrap {
+                    Some((open, close)) => CaretEdit::WrapOrBack {
+                        open,
+                        close,
+                        back: back as u32,
+                    },
+                    None => CaretEdit::Back(back as u32),
+                });
                 text
             }
             Some(PairEdit::Skip { closer }) => {
-                self.pending_caret = Some(CaretEdit::Skip(closer));
+                self.pending_caret = Some(match wrap {
+                    Some((open, close)) => CaretEdit::WrapOrSkip {
+                        open,
+                        close,
+                        closer,
+                    },
+                    None => CaretEdit::Skip(closer),
+                });
                 text
             }
-            None => text,
+            None => {
+                if let Some((open, close)) = wrap {
+                    self.pending_caret = Some(CaretEdit::WrapOrPlain { open, close });
+                }
+                text
+            }
         }
     }
 

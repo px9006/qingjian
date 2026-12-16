@@ -151,6 +151,14 @@ impl Router {
                 tracing::debug!(?session, "会话关闭");
                 None
             }
+            ClientMessage::SelectionWrapped { session } => {
+                // DLL 已经把选中的文字连括号一起替换掉了：Server 刚才按普通成对乐观记下的
+                // 「补过右半边」与引号左右交替都不再成立，清掉让下一次按键重新开始。
+                if self.focused == Some(session) {
+                    self.engine.note_selection_wrapped();
+                }
+                None
+            }
         }
     }
 

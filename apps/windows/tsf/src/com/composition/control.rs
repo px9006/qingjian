@@ -77,7 +77,7 @@ pub(super) fn next_char_probe() -> NextChar {
 }
 
 /// 插入点：选区终点（EM_GETSEL 带指针的那种用法，超过 65535 也对）。
-fn caret(window: HWND) -> u32 {
+fn selection(window: HWND) -> (u32, u32) {
     let mut start = 0u32;
     let mut end = 0u32;
     unsafe {
@@ -88,5 +88,61 @@ fn caret(window: HWND) -> u32 {
             Some(LPARAM(std::ptr::from_mut(&mut end) as isize)),
         );
     }
-    end
+    (start, end)
+}
+
+fn caret(window: HWND) -> u32 {
+    selection(window).1
+}
+
+/// 系统代管的老输入框（Win32 Edit / RichEdit，含 WinForms 的 `WindowsForms10.EDIT…`）里当前选中的文字。
+/// 这类上下文在 TSF 里读 `GetSelection` 可能是空选区，选中文字后按括号键要从控件本身读选区原文。
+/// `max` 是 UTF-16 单元上限；超过就不做包裹，退回普通成对行为。焦点不在 Edit / RichEdit 返回 `None`。
+pub(super) fn selected_text(max: usize) -> Option<String> {
+    let window = unsafe { GetFocus() };
+    if window.is_invalid() {
+        return None;
+    }
+    let mut name = [0u16; 128];
+    let length = unsafe { GetClassNameW(window, &mut name) };
+    let Ok(length) = usize::try_from(length) else {
+        return None;
+    };
+    let class = String::from_utf16_lossy(&name[..length]).to_ascii_lowercase();
+    let (start, end) = selection(window);
+    let start = start as usize;
+    let end = end as usize;
+    if end <= start || end - start > max {
+        return None;
+    }
+    if class.contains("richedit") {
+        let mut buf = vec![0u16; end - start + 1];
+        let mut range = TEXTRANGEW {
+            chrg: CHARRANGE {
+                cpMin: start as i32,
+                cpMax: end as i32,
+            },
+            lpstrText: PWSTR(buf.as_mut_ptr()),
+        };
+        let got = unsafe {
+            SendMessageW(
+                window,
+                EM_GETTEXTRANGE,
+                None,
+                Some(LPARAM(&raw mut range as isize)),
+            )
+        };
+        let got = usize::try_from(got.0).ok().filter(|got| *got > 0)?;
+        Some(String::from_utf16_lossy(&buf[..got.min(end - start)]))
+    } else if class.contains("edit") {
+        let total = usize::try_from(unsafe { GetWindowTextLengthW(window) }).ok()?;
+        let mut text = vec![0u16; total + 1];
+        let copied = usize::try_from(unsafe { GetWindowTextW(window, &mut text) }).ok()?;
+        if end > copied {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&text[start..end]))
+    } else {
+        None
+    }
 }

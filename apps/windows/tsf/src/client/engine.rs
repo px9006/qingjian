@@ -137,6 +137,14 @@ impl<S: Read + Write> EngineClient<S> {
         }
     }
 
+    /// 已经在文档里把选中的文字连括号一起替换掉：让 Server 清掉这次按键的普通成对状态。
+    /// 不等回话；Server 按消息顺序在这条之后处理下一键。
+    pub fn selection_wrapped(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::SelectionWrapped {
+            session: self.session,
+        })
+    }
+
     /// 组句起始时把应用光标前的文字送给 Server（本地整句模型的前文）。不回话。
     pub fn surrounding(&mut self, text: String) -> Result<(), ClientError> {
         self.send(&ClientMessage::Surrounding {
